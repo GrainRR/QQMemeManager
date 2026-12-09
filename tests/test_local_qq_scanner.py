@@ -120,8 +120,16 @@ def test_scan_local_qq_categories_and_nickname_cache(tmp_path: Path) -> None:
     (pe_root / "0123456789abcdef0123456789abcdef").write_bytes(dup_bytes)
     (pe_root / "copy_sticker.png").write_bytes(dup_bytes)
 
-    personal_items = scanner.scan_local_qq_category(tc_root, "999888", "personal_emoji")
+    stage_events: list[tuple[int, int, str]] = []
+    personal_items = scanner.scan_local_qq_category(
+        tc_root,
+        "999888",
+        "personal_emoji",
+        stage_cb=lambda cur, tot, msg: stage_events.append((cur, tot, msg)),
+    )
     assert len(personal_items) == 3
+    assert any("筛选" in msg for _, _, msg in stage_events)
+    assert any(cur == 3 and tot == 3 and "MD5" in msg for cur, tot, msg in stage_events)
     assert all(x.source_kind == "local_qq" for x in personal_items)
     hero_items = [x for x in personal_items if x.desc == "hero"]
     assert len(hero_items) == 1

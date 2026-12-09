@@ -494,10 +494,14 @@ def scan_local_qq_category(
     uin: str,
     category: str,
     progress_cb: Callable[[int, int], None] | None = None,
+    stage_cb: Callable[[int, int, str], None] | None = None,
 ) -> list[QQFaceItem]:
     nt_data = Path(userdata_root) / uin / "nt_qq" / "nt_data"
     cat_lower = category.lower()
     selected_paths: list[str] = []
+
+    if stage_cb:
+        stage_cb(0, 0, f"正在扫描 {get_category_display_name(category)} 目录...")
 
     if cat_lower == "pic":
         pic_root = nt_data / "Pic"
@@ -512,6 +516,8 @@ def scan_local_qq_category(
             for idx, fp in enumerate(candidates):
                 if progress_cb:
                     progress_cb(idx + 1, total)
+                if stage_cb:
+                    stage_cb(idx + 1, total, "正在扫描收藏图片...")
                 if _sniff_file_ext(fp):
                     selected_paths.append(fp)
         selected_paths.sort()
@@ -528,6 +534,8 @@ def scan_local_qq_category(
             for idx, fp in enumerate(candidates):
                 if progress_cb:
                     progress_cb(idx + 1, total)
+                if stage_cb:
+                    stage_cb(idx + 1, total, "正在解析商城表情数据...")
                 if read_marketface_gif(fp) is not None:
                     selected_paths.append(fp)
         selected_paths.sort()
@@ -544,6 +552,8 @@ def scan_local_qq_category(
             for idx, fp in enumerate(raw_files):
                 if progress_cb:
                     progress_cb(idx + 1, total)
+                if stage_cb:
+                    stage_cb(idx + 1, total, "正在筛选原图与动图...")
                 ext = _sniff_file_ext(fp)
                 if not ext:
                     continue
@@ -559,7 +569,10 @@ def scan_local_qq_category(
 
     raw_items: list[tuple[str, str, str]] = []
     md5_counts: dict[str, int] = {}
-    for fp in selected_paths:
+    parse_total = len(selected_paths)
+    for idx, fp in enumerate(selected_paths):
+        if stage_cb:
+            stage_cb(idx + 1, parse_total, "正在读取表情并计算 MD5...")
         try:
             data = read_local_qq_emoji_bytes(fp, category=category, convert_apng=False)
         except Exception:

@@ -179,6 +179,56 @@ def test_local_qq_account_dropdown_pull_and_workspace_transfer(tmp_path: Path, m
     assert ws_items[0].source == "local"
     assert ws_items[0].ext == "gif"
 
+    # Once pull + thumbnails finish, pull progress bar should auto-hide
+    _pump_until(app, lambda: not win.export_zone.pull_progress_box.isVisible())
+
+    win.close()
+    win.deleteLater()
+    app.processEvents()
+
+
+def test_pull_progress_bar_visibility_and_worker_signals(tmp_path: Path):
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(data_dir=tmp_path / "data", initial_mode="mock", enable_network_lookup=False)
+    win.show()
+
+    _pump_until(
+        app,
+        lambda: len(win._qq_faces) == 8
+        and not win._pending_pull_ids
+        and not win.export_zone.pull_progress_box.isVisible(),
+    )
+
+    # Busy (indeterminate) state
+    win.export_zone.set_loading(True, "正在连接数据源...")
+    assert win.export_zone.pull_progress_box.isVisibleTo(win)
+    assert win.export_zone.pull_progress_bar.maximum() == 0
+    assert win.export_zone.pull_progress_pct.text() == "进行中"
+
+    # Determinate progress state
+    win.export_zone.set_pull_progress(5, 10, "正在读取表情并计算 MD5...")
+    assert win.export_zone.pull_progress_box.isVisibleTo(win)
+    assert win.export_zone.pull_progress_bar.maximum() == 10
+    assert win.export_zone.pull_progress_bar.value() == 5
+    assert win.export_zone.pull_progress_pct.text() == "5 / 10 (50%)"
+
+    # Clearing hides progress bar cleanly
+    win.export_zone.set_loading(False)
+    assert not win.export_zone.pull_progress_box.isVisible()
+
+    # Clicking refresh triggers FetchQQFacesWorker progress & hides again on completion
+    seen_progress: list[tuple[int, int, str]] = []
+    orig_set_progress = win.export_zone.set_pull_progress
+
+    def _spy(cur: int, tot: int, msg: str = "") -> None:
+        seen_progress.append((cur, tot, msg))
+        orig_set_progress(cur, tot, msg)
+
+    win.export_zone.set_pull_progress = _spy  # type: ignore[method-assign]
+    win.export_zone.btn_refresh.click()
+    _pump_until(app, lambda: len(seen_progress) >= 2 and not win.export_zone.pull_progress_box.isVisible())
+    assert seen_progress[0][0] == 0
+
     win.close()
     win.deleteLater()
     app.processEvents()

@@ -90,6 +90,9 @@ class MainWindow(QMainWindow):
         self._userdata_root: str = ""
         self._local_accounts: list[LocalQQAccount] = []
         self._qq_faces: list[QQFaceItem] = []
+        self._fetch_generation = 0
+        self._pending_pull_ids: set[str] = set()
+        self._pull_total_thumbs = 0
         self._view_mode = "split"
         self._closing = False
         self._active_worker: PausableWorker | None = None
@@ -99,6 +102,7 @@ class MainWindow(QMainWindow):
         self._image_pool.setMaxThreadCount(6)
         self._image_signals = ImageFetchSignals(self)
         self._image_signals.image_ready.connect(self._on_remote_image_ready)
+        self._image_signals.image_failed.connect(self._on_remote_image_failed)
 
         self.setWindowTitle("MemeManager · QQNT 表情包工坊")
         self.setWindowIcon(build_app_icon())
@@ -383,6 +387,22 @@ class MainWindow(QMainWindow):
         self.export_zone.set_image_bytes(emoji_id, data)
         self.workspace_zone.set_image_bytes(emoji_id, data)
         self.upload_zone.set_image_bytes(emoji_id, data)
+        self._mark_pull_thumb_done(emoji_id)
+
+    def _on_remote_image_failed(self, emoji_id: str) -> None:
+        self._mark_pull_thumb_done(emoji_id)
+
+    def _mark_pull_thumb_done(self, emoji_id: str) -> None:
+        if self._closing or emoji_id not in self._pending_pull_ids:
+            return
+        self._pending_pull_ids.discard(emoji_id)
+        total = self._pull_total_thumbs
+        if not self._pending_pull_ids:
+            self._pull_total_thumbs = 0
+            self.export_zone.clear_pull_progress()
+        elif total > 0:
+            done = max(0, total - len(self._pending_pull_ids))
+            self.export_zone.set_pull_progress(done, total, "正在加载表情缩略图...")
 
     def _startup_init(self) -> None:
         if self._closing:
@@ -469,6 +489,8 @@ class MainWindow(QMainWindow):
         self._show_toast("配置已保存")
 
     def _scan_local_qq_accounts(self, auto_fetch: bool = False) -> None:
+        if auto_fetch and self.config_store.get().pull_source == "local_qq":
+            self.export_zone.set_loading(True, "正在检测已登录的 QQ 账号与本地目录...")
         cfg = self.config_store.get()
         worker = ScanLocalAccountsWorker(cfg.tencent_files_dir, self.nickname_cache, self)
         self._aux_workers.append(worker)
@@ -529,6 +551,7 @@ class MainWindow(QMainWindow):
             if userdata_root and selected_uin and actual_cat:
                 self._fetch_qq_faces()
             else:
+                self.export_zone.set_loading(False)
                 self._qq_faces = []
                 self.export_zone.set_faces([])
                 self._show_toast("未检测到本地 QQNT 数据目录，可点击「目录...」手动选择 Tencent Files")
@@ -591,26 +614,49 @@ class MainWindow(QMainWindow):
             if not root or not uin or not cat:
                 self._scan_local_qq_accounts(auto_fetch=True)
                 return
-            self.export_zone.set_loading(True)
+            self._fetch_generation += 1
+            gen = self._fetch_generation
+            self._pending_pull_ids.clear()
+            self._pull_total_thumbs = 0
+            self.export_zone.set_loading(True, f"正在从 QQ {uin} 读取本地表情...")
             worker = FetchLocalQQFacesWorker(root, uin, cat, self)
             self._aux_workers.append(worker)
-            worker.faces_loaded.connect(lambda items: self._on_qq_faces_loaded(items, worker))
-            worker.fetch_failed.connect(lambda err: self._on_qq_fetch_failed(err, worker))
+            worker.progress.connect(lambda cur, tot, msg, g=gen: self._on_pull_worker_progress(cur, tot, msg, g))
+            worker.faces_loaded.connect(lambda items, w=worker, g=gen: self._on_qq_faces_loaded(items, w, g))
+            worker.fetch_failed.connect(lambda err, w=worker, g=gen: self._on_qq_fetch_failed(err, w, g))
             worker.start()
             return
 
+        self._fetch_generation += 1
+        gen = self._fetch_generation
+        self._pending_pull_ids.clear()
+        self._pull_total_thumbs = 0
         backend = self._mock_backend if cfg.pull_source == "mock" else self._snowluma_backend
-        self.export_zone.set_loading(True)
+        msg = "正在加载 Mock 演示表情..." if cfg.pull_source == "mock" else "正在从 SnowLuma 拉取 QQ 收藏表情..."
+        self.export_zone.set_loading(True, msg)
         worker = FetchQQFacesWorker(backend, cfg.default_fetch_count, self)
         self._aux_workers.append(worker)
-        worker.faces_loaded.connect(lambda items: self._on_qq_faces_loaded(items, worker))
-        worker.fetch_failed.connect(lambda err: self._on_qq_fetch_failed(err, worker))
+        worker.progress.connect(lambda cur, tot, m, g=gen: self._on_pull_worker_progress(cur, tot, m, g))
+        worker.faces_loaded.connect(lambda items, w=worker, g=gen: self._on_qq_faces_loaded(items, w, g))
+        worker.fetch_failed.connect(lambda err, w=worker, g=gen: self._on_qq_fetch_failed(err, w, g))
         worker.start()
 
-    def _on_qq_faces_loaded(self, items: list[QQFaceItem], worker: object) -> None:
+    def _on_pull_worker_progress(self, current: int, total: int, message: str, generation: int) -> None:
+        if self._closing or generation != self._fetch_generation:
+            return
+        self.export_zone.set_pull_progress(current, total, message)
+
+    def _on_qq_faces_loaded(
+        self,
+        items: list[QQFaceItem],
+        worker: object,
+        generation: int | None = None,
+    ) -> None:
         if worker in self._aux_workers:
             self._aux_workers.remove(worker)
         if self._closing:
+            return
+        if generation is not None and generation != self._fetch_generation:
             return
         self.export_zone.set_loading(False)
         self._qq_faces = items
@@ -621,12 +667,33 @@ class MainWindow(QMainWindow):
             self._show_toast(f"已从本地 QQ 账号 {uin} 读取 {len(items)} 个表情")
         else:
             self._show_toast(f"已拉取 {len(items)} 个 QQ 收藏表情")
+
+        self._pending_pull_ids = {
+            f.emoji_id for f in items if self.media_cache.get_cached(f.emoji_id) is None
+        }
+        self._pull_total_thumbs = len(self._pending_pull_ids)
+        if self._pull_total_thumbs > 0:
+            self.export_zone.set_pull_progress(0, self._pull_total_thumbs, "正在加载表情缩略图...")
+        else:
+            self.export_zone.clear_pull_progress()
+
         for face in items:
             self._queue_face_image(face)
 
-    def _on_qq_fetch_failed(self, err: str, worker: object) -> None:
+    def _on_qq_fetch_failed(
+        self,
+        err: str,
+        worker: object,
+        generation: int | None = None,
+    ) -> None:
         if worker in self._aux_workers:
             self._aux_workers.remove(worker)
+        if self._closing:
+            return
+        if generation is not None and generation != self._fetch_generation:
+            return
+        self._pending_pull_ids.clear()
+        self._pull_total_thumbs = 0
         self.export_zone.set_loading(False)
         self._show_toast(f"拉取失败: {err}")
         QMessageBox.warning(self, "拉取 QQ 收藏失败", err)

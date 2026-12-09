@@ -159,6 +159,10 @@ def build_stylesheet(dark: bool) -> str:
         border-top: 1px solid {p.border};
         border-bottom: 1px solid {p.border};
     }}
+    QFrame#PullProgressBox {{
+        background-color: {p.sub_bg};
+        border-bottom: 1px solid {p.border};
+    }}
     QFrame#ZoneFooter {{
         background-color: {p.sub_bg};
         border-top: 1px solid {p.border};

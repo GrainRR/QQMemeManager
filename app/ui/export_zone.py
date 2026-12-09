@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMenu,
+    QProgressBar,
     QPushButton,
     QVBoxLayout,
 )
@@ -183,6 +184,28 @@ class ExportZoneWidget(QFrame):
         sub_layout.addLayout(filter_row)
         root.addWidget(subbar)
 
+        # Pull Progress Bar (visible only while scanning / fetching / hydrating thumbnails)
+        self.pull_progress_box = QFrame()
+        self.pull_progress_box.setObjectName("PullProgressBox")
+        p_layout = QVBoxLayout(self.pull_progress_box)
+        p_layout.setContentsMargins(12, 6, 12, 8)
+        p_layout.setSpacing(4)
+        p_top = QHBoxLayout()
+        p_top.setSpacing(8)
+        self.pull_progress_label = QLabel("正在拉取 QQ 表情...")
+        self.pull_progress_label.setObjectName("MutedLabel")
+        self.pull_progress_pct = QLabel("")
+        self.pull_progress_pct.setObjectName("MutedLabel")
+        p_top.addWidget(self.pull_progress_label, 1)
+        p_top.addWidget(self.pull_progress_pct)
+        self.pull_progress_bar = QProgressBar()
+        self.pull_progress_bar.setTextVisible(False)
+        self.pull_progress_bar.setFixedHeight(8)
+        p_layout.addLayout(p_top)
+        p_layout.addWidget(self.pull_progress_bar)
+        self.pull_progress_box.hide()
+        root.addWidget(self.pull_progress_box)
+
         # Grid
         self.grid = MemeGridView(
             enable_reorder=False,
@@ -237,9 +260,33 @@ class ExportZoneWidget(QFrame):
         f_layout.addLayout(row2)
         root.addWidget(footer)
 
-    def set_loading(self, loading: bool) -> None:
+    def set_loading(self, loading: bool, message: str = "") -> None:
         self.btn_refresh.setEnabled(not loading)
         self.btn_refresh.setText("拉取中..." if loading else "从 QQ 拉取")
+        if loading:
+            self.set_pull_progress(0, 0, message or "正在准备拉取 QQ 表情...")
+        else:
+            self.clear_pull_progress()
+
+    def set_pull_progress(self, current: int, total: int, message: str = "") -> None:
+        self.pull_progress_box.show()
+        if message:
+            self.pull_progress_label.setText(message)
+        if total <= 0:
+            self.pull_progress_bar.setRange(0, 0)
+            self.pull_progress_pct.setText("进行中")
+        else:
+            clamped = max(0, min(current, total))
+            self.pull_progress_bar.setRange(0, total)
+            self.pull_progress_bar.setValue(clamped)
+            pct = int(clamped * 100 / total)
+            self.pull_progress_pct.setText(f"{clamped} / {total} ({pct}%)")
+
+    def clear_pull_progress(self) -> None:
+        self.pull_progress_bar.setRange(0, 100)
+        self.pull_progress_bar.setValue(0)
+        self.pull_progress_pct.setText("")
+        self.pull_progress_box.hide()
 
     def set_expanded(self, expanded: bool) -> None:
         self._expanded = expanded

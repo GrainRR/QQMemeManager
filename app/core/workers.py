@@ -81,6 +81,7 @@ class ConnectionCheckWorker(QThread):
 class FetchQQFacesWorker(QThread):
     faces_loaded = Signal(list)  # list[QQFaceItem]
     fetch_failed = Signal(str)
+    progress = Signal(int, int, str)  # current, total, message
 
     def __init__(self, backend: CustomFaceBackend, count: int, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -89,7 +90,10 @@ class FetchQQFacesWorker(QThread):
 
     def run(self) -> None:
         try:
+            self.progress.emit(0, 0, "正在从 QQ 拉取收藏列表...")
             raw_list = self._backend.fetch_custom_face_details(self._count)
+            total = len(raw_list)
+            self.progress.emit(total, max(total, 1), f"已获取 {total} 条表情信息，正在整理...")
             md5_counts: dict[str, int] = {}
             for r in raw_list:
                 if r.md5:
@@ -149,6 +153,7 @@ class NicknameLookupWorker(QThread):
 class FetchLocalQQFacesWorker(QThread):
     faces_loaded = Signal(list)  # list[QQFaceItem]
     fetch_failed = Signal(str)
+    progress = Signal(int, int, str)  # current, total, message
 
     def __init__(
         self,
@@ -164,7 +169,23 @@ class FetchLocalQQFacesWorker(QThread):
 
     def run(self) -> None:
         try:
-            items = scan_local_qq_category(self._root, self._uin, self._category)
+            last_emit_ts = 0.0
+            last_stage = ""
+
+            def _on_stage(current: int, total: int, message: str) -> None:
+                nonlocal last_emit_ts, last_stage
+                now = time.monotonic()
+                if message != last_stage or current == total or (now - last_emit_ts) >= 0.04:
+                    last_emit_ts = now
+                    last_stage = message
+                    self.progress.emit(current, total, message)
+
+            items = scan_local_qq_category(
+                self._root,
+                self._uin,
+                self._category,
+                stage_cb=_on_stage,
+            )
             self.faces_loaded.emit(items)
         except Exception as exc:
             self.fetch_failed.emit(str(exc))
@@ -172,6 +193,7 @@ class FetchLocalQQFacesWorker(QThread):
 
 class ImageFetchSignals(QObject):
     image_ready = Signal(str, bytes)  # cache_key, raw_bytes
+    image_failed = Signal(str)  # cache_key
 
 
 class ImageFetchRunnable(QRunnable):
@@ -206,7 +228,7 @@ class ImageFetchRunnable(QRunnable):
                 )
             self._signals.image_ready.emit(self._face.emoji_id, data)
         except Exception:
-            pass
+            self._signals.image_failed.emit(self._face.emoji_id)
 
 
 class BatchDeleteWorker(PausableWorker):
