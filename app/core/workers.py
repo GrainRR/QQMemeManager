@@ -1,0 +1,515 @@
+from __future__ import annotations
+
+import base64
+import json
+import threading
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QRunnable, QThread, Signal
+
+from .image_utils import detect_image_format
+from .models import ConnectionStatus, QQFaceItem, UploadQueueItem
+from .reorder_planner import compute_move_to_front_plan
+from .snowluma_client import CustomFaceBackend, RawCustomFace
+from .storage import ConfigStore, MediaCache, WorkspaceStore, build_export_filename, write_zip_archive
+
+
+class PausableWorker(QThread):
+    progress = Signal(int, int, str)  # completed, total, current_label
+    log_message = Signal(str, str)  # level ('info'|'warn'|'error'), text
+    finished_summary = Signal(bool, str, dict)  # ok, summary, meta
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._pause_event = threading.Event()
+        self._pause_event.set()  # set = running, cleared = paused
+        self._cancel_event = threading.Event()
+
+    def pause(self) -> None:
+        self._pause_event.clear()
+        self.log_message.emit("info", "任务已暂停")
+
+    def resume(self) -> None:
+        self._pause_event.set()
+        self.log_message.emit("info", "任务已恢复")
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+        self._pause_event.set()
+        self.log_message.emit("warn", "收到取消指令，正在停止...")
+
+    @property
+    def is_paused(self) -> bool:
+        return not self._pause_event.is_set()
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    def _wait_if_paused(self) -> bool:
+        while not self._pause_event.wait(timeout=0.1):
+            if self._cancel_event.is_set():
+                return False
+        return not self._cancel_event.is_set()
+
+    def _pace_delay(self, delay_ms: int) -> None:
+        if delay_ms <= 0 or self._cancel_event.is_set():
+            return
+        self._cancel_event.wait(timeout=delay_ms / 1000.0)
+
+
+class ConnectionCheckWorker(QThread):
+    result_ready = Signal(object)  # ConnectionStatus
+
+    def __init__(self, backend: CustomFaceBackend, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._backend = backend
+
+    def run(self) -> None:
+        status: ConnectionStatus = self._backend.check_connection()
+        self.result_ready.emit(status)
+
+
+class FetchQQFacesWorker(QThread):
+    faces_loaded = Signal(list)  # list[QQFaceItem]
+    fetch_failed = Signal(str)
+
+    def __init__(self, backend: CustomFaceBackend, count: int, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._backend = backend
+        self._count = count
+
+    def run(self) -> None:
+        try:
+            raw_list = self._backend.fetch_custom_face_details(self._count)
+            md5_counts: dict[str, int] = {}
+            for r in raw_list:
+                if r.md5:
+                    md5_counts[r.md5] = md5_counts.get(r.md5, 0) + 1
+            items = [
+                QQFaceItem(
+                    emoji_id=r.emoji_id,
+                    md5=r.md5,
+                    desc=r.desc,
+                    url=r.url,
+                    order_index=idx,
+                    is_duplicate=bool(r.md5 and md5_counts.get(r.md5, 0) > 1),
+                )
+                for idx, r in enumerate(raw_list)
+            ]
+            self.faces_loaded.emit(items)
+        except Exception as exc:
+            self.fetch_failed.emit(str(exc))
+
+
+class ImageFetchSignals(QObject):
+    image_ready = Signal(str, bytes)  # cache_key, raw_bytes
+
+
+class ImageFetchRunnable(QRunnable):
+    def __init__(
+        self,
+        face: RawCustomFace,
+        backend: CustomFaceBackend,
+        cache: MediaCache,
+        signals: ImageFetchSignals,
+    ) -> None:
+        super().__init__()
+        self._face = face
+        self._backend = backend
+        self._cache = cache
+        self._signals = signals
+
+    def run(self) -> None:
+        try:
+            data = self._cache.get_or_fetch(
+                self._face.emoji_id,
+                lambda: self._backend.fetch_image_bytes(self._face),
+            )
+            self._signals.image_ready.emit(self._face.emoji_id, data)
+        except Exception:
+            pass
+
+
+class BatchDeleteWorker(PausableWorker):
+    def __init__(
+        self,
+        backend: CustomFaceBackend,
+        media_cache: MediaCache,
+        config_store: ConfigStore,
+        faces: list[QQFaceItem],
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._backend = backend
+        self._media_cache = media_cache
+        self._config_store = config_store
+        self._faces = faces
+
+    def run(self) -> None:
+        total = len(self._faces)
+        succeeded = 0
+        failed = 0
+        delay_ms = self._config_store.get().request_delay_ms
+        self.log_message.emit("info", f"开始批量删除 {total} 个 QQ 收藏表情")
+
+        for idx, face in enumerate(self._faces):
+            if not self._wait_if_paused():
+                break
+            label = face.desc or face.emoji_id[-12:]
+            self.progress.emit(idx, total, f"删除: {label}")
+            try:
+                self._backend.delete_custom_face(face.emoji_id)
+                self._media_cache.delete_key(face.emoji_id)
+                succeeded += 1
+                self.log_message.emit("info", f"已删除：{label}")
+            except Exception as exc:
+                failed += 1
+                self.log_message.emit("error", f"删除失败 {label}: {exc}")
+            self.progress.emit(idx + 1, total, label)
+            if idx + 1 < total:
+                self._pace_delay(delay_ms)
+
+        summary = f"批量删除完成：成功 {succeeded}，失败 {failed}" + ("（已取消）" if self.is_cancelled else "")
+        self.finished_summary.emit(failed == 0 and not self.is_cancelled, summary, {"succeeded": succeeded, "failed": failed})
+
+
+class BatchUploadWorker(PausableWorker):
+    item_updated = Signal(str, str, str, str)  # item_id, status, uploaded_emoji_id, error
+
+    def __init__(
+        self,
+        backend: CustomFaceBackend,
+        media_cache: MediaCache,
+        workspace_store: WorkspaceStore,
+        config_store: ConfigStore,
+        items: list[UploadQueueItem],
+        skip_duplicates: bool = True,
+        preserve_order: bool = True,
+        verify_after_upload: bool = True,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._backend = backend
+        self._media_cache = media_cache
+        self._workspace_store = workspace_store
+        self._config_store = config_store
+        self._items = items
+        self._skip_duplicates = skip_duplicates
+        self._preserve_order = preserve_order
+        self._verify_after_upload = verify_after_upload
+
+    def run(self) -> None:
+        cfg = self._config_store.get()
+        execution = list(reversed(self._items)) if self._preserve_order else list(self._items)
+        total = len(execution)
+        succeeded = 0
+        skipped = 0
+        failed = 0
+        existing_md5s: set[str] = set()
+
+        self.log_message.emit(
+            "info",
+            f"准备批量导入 {total} 个表情（{'自动倒序上传以保持界面顺序' if self._preserve_order else '正序上传'}）",
+        )
+
+        if self._skip_duplicates:
+            try:
+                current = self._backend.fetch_custom_face_details(max(cfg.default_fetch_count, 1000))
+                existing_md5s = {f.md5.upper() for f in current if f.md5}
+                self.log_message.emit("info", f"已拉取当前 QQ 收藏 {len(current)} 项用于 MD5 查重")
+            except Exception as exc:
+                self.log_message.emit("warn", f"查重拉取失败，将继续上传: {exc}")
+
+        uploaded_check: list[tuple[UploadQueueItem, str]] = []
+
+        for idx, item in enumerate(execution):
+            if not self._wait_if_paused():
+                break
+            label = item.desc or item.file_name or item.md5
+            self.progress.emit(idx, total, f"导入: {label}")
+
+            if self._skip_duplicates and item.md5.upper() in existing_md5s:
+                skipped += 1
+                msg = "QQ 收藏夹中已存在相同 MD5 的表情"
+                self._workspace_store.update_upload_item(item.id, status="skipped", error=msg)
+                self.item_updated.emit(item.id, "skipped", "", msg)
+                self.log_message.emit("warn", f"跳过重复表情：{label}")
+                self.progress.emit(idx + 1, total, label)
+                continue
+
+            self._workspace_store.update_upload_item(item.id, status="uploading", error="")
+            self.item_updated.emit(item.id, "uploading", "", "")
+
+            try:
+                if item.local_file_id:
+                    data = self._workspace_store.read_local_bytes(item.local_file_id)
+                elif item.emoji_id or item.qq_url:
+                    data = self._media_cache.get_or_fetch(
+                        item.emoji_id or item.md5,
+                        lambda i=item: self._backend.fetch_image_bytes(
+                            RawCustomFace(emoji_id=i.emoji_id, md5=i.md5, desc=i.desc, url=i.qq_url)
+                        ),
+                    )
+                else:
+                    raise RuntimeError("找不到本地图片或远程表情来源")
+
+                source = "base64://" + base64.b64encode(data).decode("ascii")
+                new_id = self._backend.add_custom_face(source, item.desc)
+                existing_md5s.add(item.md5.upper())
+                uploaded_check.append((item, new_id))
+                succeeded += 1
+                self._workspace_store.update_upload_item(
+                    item.id, status="success", uploaded_emoji_id=new_id, error=""
+                )
+                self.item_updated.emit(item.id, "success", new_id, "")
+                self.log_message.emit("info", f"导入成功：{label} -> {new_id}")
+            except Exception as exc:
+                failed += 1
+                err_msg = str(exc)
+                self._workspace_store.update_upload_item(item.id, status="failed", error=err_msg)
+                self.item_updated.emit(item.id, "failed", "", err_msg)
+                self.log_message.emit("error", f"导入失败 {label}: {err_msg}")
+
+            self.progress.emit(idx + 1, total, label)
+            if idx + 1 < total:
+                self._pace_delay(cfg.request_delay_ms)
+
+        if self._verify_after_upload and uploaded_check and not self.is_cancelled:
+            try:
+                latest = self._backend.fetch_custom_face_details(max(cfg.default_fetch_count, 1000))
+                server_md5s = {f.md5.upper() for f in latest}
+                missing = 0
+                for item, _ in uploaded_check:
+                    if item.md5.upper() not in server_md5s:
+                        missing += 1
+                        succeeded = max(0, succeeded - 1)
+                        failed += 1
+                        msg = "二次拉取列表未找到该表情（可能超过收藏上限或被服务端拦截）"
+                        self._workspace_store.update_upload_item(item.id, status="failed", error=msg)
+                        self.item_updated.emit(item.id, "failed", "", msg)
+                if missing:
+                    self.log_message.emit("warn", f"二次校验发现 {missing} 项未确认入库")
+                else:
+                    self.log_message.emit("info", f"二次校验通过：{len(uploaded_check)} 项均已在 QQ 收藏夹生效")
+            except Exception as exc:
+                self.log_message.emit("warn", f"上传后二次校验拉取失败: {exc}")
+
+        summary = f"批量导入完成：成功 {succeeded}，跳过 {skipped}，失败 {failed}" + (
+            "（已取消）" if self.is_cancelled else ""
+        )
+        self.finished_summary.emit(
+            failed == 0 and not self.is_cancelled,
+            summary,
+            {"succeeded": succeeded, "skipped": skipped, "failed": failed},
+        )
+
+
+class ReorderSyncWorker(PausableWorker):
+    def __init__(
+        self,
+        backend: CustomFaceBackend,
+        config_store: ConfigStore,
+        target_emoji_ids: list[str],
+        desc_updates: dict[str, str],
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._backend = backend
+        self._config_store = config_store
+        self._target_ids = target_emoji_ids
+        self._desc_updates = desc_updates
+
+    def run(self) -> None:
+        cfg = self._config_store.get()
+        succeeded = 0
+        failed = 0
+        try:
+            current = self._backend.fetch_custom_face_details(max(cfg.default_fetch_count, 2000))
+            cur_map = {f.emoji_id: f for f in current}
+            changed_descs = [
+                (eid, new_desc)
+                for eid, new_desc in self._desc_updates.items()
+                if eid in cur_map and cur_map[eid].desc != new_desc
+            ]
+            plan = compute_move_to_front_plan([f.emoji_id for f in current], self._target_ids)
+            total = len(changed_descs) + len(plan.moves)
+            self.log_message.emit(
+                "info",
+                f"排序规划：保留尾部 {plan.preserved_suffix_count} 项，需置顶 {len(plan.moves)} 次，改备注 {len(changed_descs)} 条",
+            )
+            if total == 0:
+                self.finished_summary.emit(True, "当前顺序与备注已与 QQ 云端一致", {"succeeded": 0, "failed": 0})
+                return
+
+            done = 0
+            for eid, desc in changed_descs:
+                if not self._wait_if_paused():
+                    break
+                self.progress.emit(done, total, f"更新备注: {desc or '(清空)'}")
+                try:
+                    self._backend.modify_custom_face(eid, desc)
+                    succeeded += 1
+                    self.log_message.emit("info", f"已更新备注 {eid[-10:]} -> 「{desc}」")
+                except Exception as exc:
+                    failed += 1
+                    self.log_message.emit("error", f"更新备注失败 {eid[-10:]}: {exc}")
+                done += 1
+                self.progress.emit(done, total, desc or eid)
+                self._pace_delay(cfg.request_delay_ms)
+
+            for eid in plan.moves:
+                if not self._wait_if_paused():
+                    break
+                face = cur_map.get(eid)
+                label = face.desc if face and face.desc else eid[-12:]
+                self.progress.emit(done, total, f"置顶移动: {label}")
+                try:
+                    self._backend.move_custom_face_to_front(eid)
+                    succeeded += 1
+                    self.log_message.emit("info", f"已移至最前：{label}")
+                except Exception as exc:
+                    failed += 1
+                    self.log_message.emit("error", f"置顶移动失败 {label}: {exc}")
+                done += 1
+                self.progress.emit(done, total, label)
+                if done < total:
+                    self._pace_delay(cfg.request_delay_ms)
+        except Exception as exc:
+            failed += 1
+            self.log_message.emit("error", f"排序同步异常: {exc}")
+
+        summary = f"排序同步结束：成功 {succeeded}，失败 {failed}" + ("（已取消）" if self.is_cancelled else "")
+        self.finished_summary.emit(failed == 0 and not self.is_cancelled, summary, {"succeeded": succeeded, "failed": failed})
+
+
+class ExportDirWorker(PausableWorker):
+    def __init__(
+        self,
+        backend: CustomFaceBackend,
+        media_cache: MediaCache,
+        faces: list[QQFaceItem],
+        target_dir: str,
+        include_prefix: bool = True,
+        uin: str = "",
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._backend = backend
+        self._media_cache = media_cache
+        self._faces = faces
+        self._target_dir = Path(target_dir)
+        self._include_prefix = include_prefix
+        self._uin = uin
+
+    def run(self) -> None:
+        total = len(self._faces)
+        succeeded = 0
+        failed = 0
+        manifest_items = []
+        self._target_dir.mkdir(parents=True, exist_ok=True)
+        self.log_message.emit("info", f"开始导出 {total} 个表情到 {self._target_dir}")
+
+        for idx, face in enumerate(self._faces):
+            if not self._wait_if_paused():
+                break
+            label = face.desc or face.md5[:8]
+            self.progress.emit(idx, total, f"导出: {label}")
+            try:
+                data = self._media_cache.get_or_fetch(
+                    face.emoji_id,
+                    lambda f=face: self._backend.fetch_image_bytes(
+                        RawCustomFace(emoji_id=f.emoji_id, md5=f.md5, desc=f.desc, url=f.url)
+                    ),
+                )
+                ext = detect_image_format(data).ext
+                if ext == "bin":
+                    ext = "png"
+                file_name = build_export_filename(idx, total, face.desc, face.md5, ext, self._include_prefix)
+                (self._target_dir / file_name).write_bytes(data)
+                manifest_items.append(
+                    {
+                        "orderIndex": face.order_index,
+                        "emojiId": face.emoji_id,
+                        "md5": face.md5,
+                        "desc": face.desc,
+                        "fileName": file_name,
+                        "sizeBytes": len(data),
+                    }
+                )
+                succeeded += 1
+                self.log_message.emit("info", f"已导出：{file_name}")
+            except Exception as exc:
+                failed += 1
+                self.log_message.emit("error", f"导出失败 {label}: {exc}")
+            self.progress.emit(idx + 1, total, label)
+
+        if not self.is_cancelled:
+            (self._target_dir / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "exportedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                        "uin": self._uin,
+                        "count": len(manifest_items),
+                        "items": manifest_items,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            self.log_message.emit("info", "已生成 manifest.json 元数据清单")
+
+        summary = f"导出目录完成：成功 {succeeded}，失败 {failed}"
+        self.finished_summary.emit(failed == 0 and not self.is_cancelled, summary, {"target_dir": str(self._target_dir)})
+
+
+class ExportZipWorker(PausableWorker):
+    def __init__(
+        self,
+        backend: CustomFaceBackend,
+        media_cache: MediaCache,
+        faces: list[QQFaceItem],
+        zip_path: str,
+        uin: str = "",
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._backend = backend
+        self._media_cache = media_cache
+        self._faces = faces
+        self._zip_path = zip_path
+        self._uin = uin
+
+    def run(self) -> None:
+        total = len(self._faces)
+        records: list[tuple[int, str, str, str, bytes]] = []
+        failed = 0
+        self.log_message.emit("info", f"开始打包 {total} 个表情为 ZIP：{self._zip_path}")
+
+        for idx, face in enumerate(self._faces):
+            if not self._wait_if_paused():
+                break
+            label = face.desc or face.md5[:8]
+            self.progress.emit(idx, total, f"下载打包: {label}")
+            try:
+                data = self._media_cache.get_or_fetch(
+                    face.emoji_id,
+                    lambda f=face: self._backend.fetch_image_bytes(
+                        RawCustomFace(emoji_id=f.emoji_id, md5=f.md5, desc=f.desc, url=f.url)
+                    ),
+                )
+                records.append((face.order_index, face.emoji_id, face.md5, face.desc, data))
+            except Exception as exc:
+                failed += 1
+                self.log_message.emit("error", f"下载失败 {label}: {exc}")
+            self.progress.emit(idx + 1, total, label)
+
+        count = 0
+        if records and not self.is_cancelled:
+            count = write_zip_archive(self._zip_path, records, uin=self._uin)
+            self.log_message.emit("info", f"ZIP 打包完成（共 {count} 张）")
+
+        summary = f"ZIP 导出完成：成功 {count}，失败 {failed}"
+        self.finished_summary.emit(failed == 0 and not self.is_cancelled, summary, {"zip_path": self._zip_path})
