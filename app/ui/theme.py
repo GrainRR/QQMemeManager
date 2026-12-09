@@ -221,16 +221,38 @@ def build_stylesheet(dark: bool) -> str:
         font-size: 10px;
         font-weight: 700;
     }}
-    QLineEdit, QSpinBox, QPlainTextEdit {{
+    QLineEdit, QSpinBox, QPlainTextEdit, QComboBox {{
         background-color: {p.sub_bg};
         border: 1px solid {p.border_strong};
         border-radius: 9px;
-        padding: 6px 10px;
+        padding: 5px 10px;
         color: {p.text_primary};
         selection-background-color: {p.accent};
     }}
-    QLineEdit:focus, QSpinBox:focus {{
+    QLineEdit:focus, QSpinBox:focus, QComboBox:focus {{
         border: 1px solid {p.accent};
+    }}
+    QComboBox::drop-down {{
+        border: none;
+        width: 22px;
+    }}
+    QComboBox::down-arrow {{
+        width: 0;
+        height: 0;
+        border-left: 4px solid transparent;
+        border-right: 4px solid transparent;
+        border-top: 5px solid {p.text_muted};
+        margin-right: 6px;
+    }}
+    QComboBox QAbstractItemView {{
+        background-color: {p.panel_bg};
+        border: 1px solid {p.border_strong};
+        border-radius: 8px;
+        padding: 4px;
+        color: {p.text_primary};
+        selection-background-color: {p.accent};
+        selection-color: #FFFFFF;
+        outline: none;
     }}
     QPushButton {{
         background-color: {btn_sec_bg};

@@ -21,7 +21,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.core.models import AppConfig, ConnectionStatus, QQFaceItem, StagedItem, UploadQueueItem
+from app.core.local_qq_scanner import NicknameCache, read_local_qq_emoji_bytes
+from app.core.models import (
+    AppConfig,
+    ConnectionStatus,
+    LocalQQAccount,
+    PullSource,
+    QQFaceItem,
+    StagedItem,
+    UploadQueueItem,
+)
 from app.core.reorder_planner import compute_move_to_front_plan
 from app.core.snowluma_client import CustomFaceBackend, MockFaceBackend, RawCustomFace, SnowLumaHttpBackend
 from app.core.storage import (
@@ -37,11 +46,14 @@ from app.core.workers import (
     ConnectionCheckWorker,
     ExportDirWorker,
     ExportZipWorker,
+    FetchLocalQQFacesWorker,
     FetchQQFacesWorker,
     ImageFetchRunnable,
     ImageFetchSignals,
+    NicknameLookupWorker,
     PausableWorker,
     ReorderSyncWorker,
+    ScanLocalAccountsWorker,
 )
 from app.ui.dialogs import ExportOptionsDialog, LightboxDialog, SettingsDialog, TaskDockPanel
 from app.ui.export_zone import ExportZoneWidget
@@ -51,19 +63,35 @@ from app.ui.workspace_zone import WorkspaceZoneWidget
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, data_dir: Path | None = None, initial_mode: str | None = None) -> None:
+    def __init__(
+        self,
+        data_dir: Path | None = None,
+        initial_mode: str | None = None,
+        enable_network_lookup: bool = True,
+    ) -> None:
         super().__init__()
         self.data_dir = Path(data_dir) if data_dir else resolve_default_data_dir()
-        initial_cfg = {"mode": initial_mode} if initial_mode in ("mock", "snowluma") else None
+        initial_cfg = (
+            {"mode": initial_mode, "pull_source": initial_mode}
+            if initial_mode in ("mock", "snowluma")
+            else None
+        )
         self.config_store = ConfigStore(self.data_dir, initial_cfg)
+        if initial_mode in ("mock", "snowluma"):
+            self.config_store.update(mode=initial_mode, pull_source=initial_mode)
         self.workspace_store = WorkspaceStore(self.data_dir)
         self.media_cache = MediaCache(self.data_dir)
+        self.nickname_cache = NicknameCache(self.data_dir)
+        self._enable_network_lookup = enable_network_lookup
 
         self._snowluma_backend = SnowLumaHttpBackend(self.config_store.get)
         self._mock_backend = MockFaceBackend(seed_samples=True)
         self._connection: ConnectionStatus | None = None
+        self._userdata_root: str = ""
+        self._local_accounts: list[LocalQQAccount] = []
         self._qq_faces: list[QQFaceItem] = []
         self._view_mode = "split"
+        self._closing = False
         self._active_worker: PausableWorker | None = None
         self._aux_workers: list[object] = []
 
@@ -78,11 +106,12 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1024, 680)
 
         self._build_ui()
+        self.export_zone.set_pull_source(self.config_store.get().pull_source)
         self._apply_theme(self.config_store.get().theme == "dark")
         self._restore_workspace_and_upload()
         self._setup_shortcuts()
 
-        QTimer.singleShot(50, self._check_connection_and_load)
+        QTimer.singleShot(50, self._startup_init)
 
     def _backend(self) -> CustomFaceBackend:
         return self._mock_backend if self.config_store.get().mode == "mock" else self._snowluma_backend
@@ -218,6 +247,11 @@ class MainWindow(QMainWindow):
 
         # Wire Zone Signals
         self.export_zone.refresh_requested.connect(self._fetch_qq_faces)
+        self.export_zone.pull_source_changed.connect(self._on_pull_source_changed)
+        self.export_zone.qq_account_changed.connect(self._on_qq_account_changed)
+        self.export_zone.qq_category_changed.connect(self._on_qq_category_changed)
+        self.export_zone.data_root_selected.connect(self._on_data_root_selected)
+        self.export_zone.rescan_accounts_requested.connect(lambda: self._scan_local_qq_accounts(auto_fetch=True))
         self.export_zone.batch_delete_requested.connect(self._handle_batch_delete)
         self.export_zone.export_zip_requested.connect(self._handle_export_zip)
         self.export_zone.export_dir_requested.connect(self._handle_export_dir)
@@ -328,22 +362,58 @@ class MainWindow(QMainWindow):
         task = ImageFetchRunnable(face, self._backend(), self.media_cache, self._image_signals)
         self._image_pool.start(task)
 
+    def _queue_face_image(self, face: QQFaceItem) -> None:
+        cached = self.media_cache.get_cached(face.emoji_id)
+        if cached is not None:
+            self._on_remote_image_ready(face.emoji_id, cached)
+            return
+        raw = RawCustomFace(emoji_id=face.emoji_id, md5=face.md5, desc=face.desc, url=face.url)
+        backend = self._mock_backend if face.source_kind == "mock" else self._snowluma_backend
+        task = ImageFetchRunnable(
+            raw,
+            backend,
+            self.media_cache,
+            self._image_signals,
+            local_path=face.local_path,
+            category=face.category,
+        )
+        self._image_pool.start(task)
+
     def _on_remote_image_ready(self, emoji_id: str, data: bytes) -> None:
         self.export_zone.set_image_bytes(emoji_id, data)
         self.workspace_zone.set_image_bytes(emoji_id, data)
         self.upload_zone.set_image_bytes(emoji_id, data)
 
+    def _startup_init(self) -> None:
+        if self._closing:
+            return
+        cfg = self.config_store.get()
+        self._check_connection(auto_fetch=(cfg.pull_source != "local_qq"))
+        if cfg.pull_source != "mock":
+            self._scan_local_qq_accounts(auto_fetch=(cfg.pull_source == "local_qq"))
+
     def _check_connection_and_load(self) -> None:
+        self._check_connection(auto_fetch=(self.config_store.get().pull_source != "local_qq"))
+
+    def _check_connection(self, auto_fetch: bool = True) -> None:
         self.conn_label.setText("检测中...")
         worker = ConnectionCheckWorker(self._backend(), self)
         self._aux_workers.append(worker)
-        worker.result_ready.connect(lambda st: self._on_connection_checked(st, worker))
+        worker.result_ready.connect(lambda st: self._on_connection_checked(st, worker, auto_fetch=auto_fetch))
         worker.start()
 
-    def _on_connection_checked(self, status: ConnectionStatus, worker: object) -> None:
+    def _on_connection_checked(
+        self,
+        status: ConnectionStatus,
+        worker: object,
+        auto_fetch: bool = True,
+    ) -> None:
         if worker in self._aux_workers:
             self._aux_workers.remove(worker)
+        if self._closing:
+            return
         self._connection = status
+        self.export_zone.set_snowluma_account(status)
         if status.online:
             if status.mode == "mock":
                 self.conn_dot.setStyleSheet("color: #F59E0B; font-size: 13px;")
@@ -351,20 +421,28 @@ class MainWindow(QMainWindow):
             else:
                 self.conn_dot.setStyleSheet("color: #10B981; font-size: 13px;")
                 self.conn_label.setText(f"{status.nickname or 'QQ'} ({status.uin})")
+                if status.uin and status.nickname:
+                    self.nickname_cache.put(status.uin, status.nickname)
+                    self.export_zone.update_account_nickname(status.uin, status.nickname)
             self.offline_banner.hide()
-            self._fetch_qq_faces()
+            if auto_fetch:
+                self._fetch_qq_faces()
         else:
             self.conn_dot.setStyleSheet("color: #F43F5E; font-size: 13px;")
             self.conn_label.setText("未连接 SnowLuma")
             cfg = self.config_store.get()
-            self.offline_label.setText(
-                f"未能连接到 SnowLuma ({cfg.snowluma_url})：{status.message}。请先运行 SnowLuma 或切换至 Mock 演示模式。"
-            )
-            self.offline_banner.show()
+            if cfg.pull_source == "snowluma":
+                self.offline_label.setText(
+                    f"未能连接到 SnowLuma ({cfg.snowluma_url})：{status.message}。请先运行 SnowLuma 或切换至本地 QQNT / Mock 模式。"
+                )
+                self.offline_banner.show()
+            else:
+                self.offline_banner.hide()
 
     def _switch_to_mock(self) -> None:
-        self.config_store.update(mode="mock")
-        self._check_connection_and_load()
+        self.config_store.update(mode="mock", pull_source="mock")
+        self.export_zone.set_pull_source("mock")
+        self._check_connection(auto_fetch=True)
         self._show_toast("已切换到 Mock 本地演示模式")
 
     def _open_settings(self) -> None:
@@ -373,8 +451,11 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def _on_settings_saved(self, new_cfg: AppConfig, status: ConnectionStatus) -> None:
+        cur_pull = self.config_store.get().pull_source
+        next_pull = "mock" if new_cfg.mode == "mock" and cur_pull == "snowluma" else cur_pull
         self.config_store.update(
             mode=new_cfg.mode,
+            pull_source=next_pull,
             snowluma_url=new_cfg.snowluma_url,
             access_token=new_cfg.access_token,
             default_fetch_count=new_cfg.default_fetch_count,
@@ -382,13 +463,145 @@ class MainWindow(QMainWindow):
             request_delay_ms=new_cfg.request_delay_ms,
             timeout_ms=new_cfg.timeout_ms,
         )
-        self._on_connection_checked(status, None)
+        if next_pull != cur_pull:
+            self.export_zone.set_pull_source(next_pull)
+        self._on_connection_checked(status, None, auto_fetch=(next_pull != "local_qq"))
         self._show_toast("配置已保存")
 
+    def _scan_local_qq_accounts(self, auto_fetch: bool = False) -> None:
+        cfg = self.config_store.get()
+        worker = ScanLocalAccountsWorker(cfg.tencent_files_dir, self.nickname_cache, self)
+        self._aux_workers.append(worker)
+        worker.accounts_ready.connect(
+            lambda root, accs: self._on_local_accounts_ready(root, accs, worker, auto_fetch=auto_fetch)
+        )
+        worker.start()
+
+    def _on_local_accounts_ready(
+        self,
+        userdata_root: str,
+        accounts: list[LocalQQAccount],
+        worker: object,
+        auto_fetch: bool = False,
+    ) -> None:
+        if worker in self._aux_workers:
+            self._aux_workers.remove(worker)
+        if self._closing:
+            return
+        self._userdata_root = userdata_root
+        self._local_accounts = list(accounts)
+
+        if self._connection and self._connection.online and self._connection.mode != "mock":
+            for acc in self._local_accounts:
+                if acc.uin == self._connection.uin and self._connection.nickname:
+                    acc.nickname = self._connection.nickname
+                    self.nickname_cache.put(acc.uin, self._connection.nickname)
+
+        cfg = self.config_store.get()
+        available_uins = {a.uin for a in self._local_accounts}
+        selected_uin = cfg.selected_qq_uin if cfg.selected_qq_uin in available_uins else (
+            self._local_accounts[0].uin if self._local_accounts else ""
+        )
+        selected_cat = cfg.selected_qq_category or "personal_emoji"
+
+        self.export_zone.set_local_accounts(
+            userdata_root,
+            self._local_accounts,
+            selected_uin=selected_uin,
+            selected_category=selected_cat,
+        )
+        actual_cat = self.export_zone.current_qq_category() or selected_cat
+        if selected_uin != cfg.selected_qq_uin or actual_cat != cfg.selected_qq_category:
+            self.config_store.update(selected_qq_uin=selected_uin, selected_qq_category=actual_cat)
+
+        if self._enable_network_lookup and self._local_accounts:
+            missing_uins = [a.uin for a in self._local_accounts if not a.nickname][:12]
+            if missing_uins:
+                nick_worker = NicknameLookupWorker(missing_uins, self.nickname_cache, self)
+                self._aux_workers.append(nick_worker)
+                nick_worker.nickname_ready.connect(self._on_nickname_ready)
+                nick_worker.finished.connect(
+                    lambda: self._aux_workers.remove(nick_worker) if nick_worker in self._aux_workers else None
+                )
+                nick_worker.start()
+
+        if auto_fetch and self.config_store.get().pull_source == "local_qq":
+            if userdata_root and selected_uin and actual_cat:
+                self._fetch_qq_faces()
+            else:
+                self._qq_faces = []
+                self.export_zone.set_faces([])
+                self._show_toast("未检测到本地 QQNT 数据目录，可点击「目录...」手动选择 Tencent Files")
+
+    def _on_nickname_ready(self, uin: str, nickname: str) -> None:
+        for acc in self._local_accounts:
+            if acc.uin == uin:
+                acc.nickname = nickname
+                break
+        self.export_zone.update_account_nickname(uin, nickname)
+
+    def _on_pull_source_changed(self, source: str) -> None:
+        pull_source: PullSource = source if source in ("local_qq", "snowluma", "mock") else "local_qq"  # type: ignore[assignment]
+        if pull_source == "mock":
+            self.config_store.update(pull_source="mock", mode="mock")
+            self.offline_banner.hide()
+            self._check_connection(auto_fetch=True)
+            self._show_toast("拉取来源已切换为 Mock 演示")
+        elif pull_source == "snowluma":
+            self.config_store.update(pull_source="snowluma", mode="snowluma")
+            self._check_connection(auto_fetch=True)
+            self._show_toast("拉取来源已切换为 SnowLuma 云端")
+        else:
+            self.config_store.update(pull_source="local_qq")
+            self.offline_banner.hide()
+            if self._local_accounts and self._userdata_root:
+                cfg = self.config_store.get()
+                self.export_zone.set_local_accounts(
+                    self._userdata_root,
+                    self._local_accounts,
+                    selected_uin=cfg.selected_qq_uin,
+                    selected_category=cfg.selected_qq_category,
+                )
+                self._fetch_qq_faces()
+            else:
+                self._scan_local_qq_accounts(auto_fetch=True)
+
+    def _on_qq_account_changed(self, uin: str) -> None:
+        cat = self.export_zone.current_qq_category() or "personal_emoji"
+        self.config_store.update(selected_qq_uin=uin, selected_qq_category=cat)
+        if self.config_store.get().pull_source == "local_qq":
+            self._fetch_qq_faces()
+
+    def _on_qq_category_changed(self, category: str) -> None:
+        self.config_store.update(selected_qq_category=category)
+        if self.config_store.get().pull_source == "local_qq":
+            self._fetch_qq_faces()
+
+    def _on_data_root_selected(self, chosen_dir: str) -> None:
+        self.config_store.update(tencent_files_dir=chosen_dir, selected_qq_uin="")
+        self._show_toast(f"已切换 QQ 数据目录: {chosen_dir}")
+        self._scan_local_qq_accounts(auto_fetch=(self.config_store.get().pull_source == "local_qq"))
+
     def _fetch_qq_faces(self) -> None:
+        cfg = self.config_store.get()
+        if cfg.pull_source == "local_qq":
+            uin = self.export_zone.current_qq_uin() or cfg.selected_qq_uin
+            cat = self.export_zone.current_qq_category() or cfg.selected_qq_category or "personal_emoji"
+            root = self._userdata_root or cfg.tencent_files_dir
+            if not root or not uin or not cat:
+                self._scan_local_qq_accounts(auto_fetch=True)
+                return
+            self.export_zone.set_loading(True)
+            worker = FetchLocalQQFacesWorker(root, uin, cat, self)
+            self._aux_workers.append(worker)
+            worker.faces_loaded.connect(lambda items: self._on_qq_faces_loaded(items, worker))
+            worker.fetch_failed.connect(lambda err: self._on_qq_fetch_failed(err, worker))
+            worker.start()
+            return
+
+        backend = self._mock_backend if cfg.pull_source == "mock" else self._snowluma_backend
         self.export_zone.set_loading(True)
-        count = self.config_store.get().default_fetch_count
-        worker = FetchQQFacesWorker(self._backend(), count, self)
+        worker = FetchQQFacesWorker(backend, cfg.default_fetch_count, self)
         self._aux_workers.append(worker)
         worker.faces_loaded.connect(lambda items: self._on_qq_faces_loaded(items, worker))
         worker.fetch_failed.connect(lambda err: self._on_qq_fetch_failed(err, worker))
@@ -397,15 +610,19 @@ class MainWindow(QMainWindow):
     def _on_qq_faces_loaded(self, items: list[QQFaceItem], worker: object) -> None:
         if worker in self._aux_workers:
             self._aux_workers.remove(worker)
+        if self._closing:
+            return
         self.export_zone.set_loading(False)
         self._qq_faces = items
         self.export_zone.set_faces(items)
         self.upload_zone.set_qq_md5s({f.md5 for f in items if f.md5})
-        self._show_toast(f"已拉取 {len(items)} 个 QQ 收藏表情")
+        if self.config_store.get().pull_source == "local_qq":
+            uin = self.export_zone.current_qq_uin() or self.config_store.get().selected_qq_uin
+            self._show_toast(f"已从本地 QQ 账号 {uin} 读取 {len(items)} 个表情")
+        else:
+            self._show_toast(f"已拉取 {len(items)} 个 QQ 收藏表情")
         for face in items:
-            self._queue_remote_image(
-                RawCustomFace(emoji_id=face.emoji_id, md5=face.md5, desc=face.desc, url=face.url)
-            )
+            self._queue_face_image(face)
 
     def _on_qq_fetch_failed(self, err: str, worker: object) -> None:
         if worker in self._aux_workers:
@@ -443,10 +660,59 @@ class MainWindow(QMainWindow):
     def _handle_batch_delete(self, faces: list[QQFaceItem]) -> None:
         if not faces or not self._ensure_no_active_job():
             return
+
+        local_faces = [f for f in faces if f.source_kind == "local_qq"]
+        cloud_faces = [f for f in faces if f.source_kind != "local_qq"]
+        target_faces = list(cloud_faces)
+        refresh_on_done = True
+
+        if local_faces:
+            selected_uin = self.export_zone.current_qq_uin() or self.config_store.get().selected_qq_uin
+            if (
+                self._connection
+                and self._connection.online
+                and self._connection.mode == "snowluma"
+                and self._connection.uin == selected_uin
+            ):
+                try:
+                    raw_cloud = self._snowluma_backend.fetch_custom_face_details(
+                        count=self.config_store.get().default_fetch_count
+                    )
+                    by_md5 = {r.md5.lower(): r for r in raw_cloud if r.md5}
+                    for lf in local_faces:
+                        matched = by_md5.get(lf.md5.lower()) if lf.md5 else None
+                        if matched:
+                            target_faces.append(
+                                QQFaceItem(
+                                    emoji_id=matched.emoji_id,
+                                    md5=matched.md5,
+                                    desc=matched.desc or lf.desc,
+                                    url=matched.url,
+                                    order_index=lf.order_index,
+                                    source_kind="snowluma",
+                                )
+                            )
+                    refresh_on_done = False
+                except Exception as exc:
+                    QMessageBox.warning(self, "查询云端收藏失败", f"无法从 SnowLuma 匹配云端表情 ID: {exc}")
+                    return
+
+            if not target_faces:
+                QMessageBox.information(
+                    self,
+                    "本地 QQ 目录不支持直接云端删除",
+                    f"本地 QQ 账号目录当前为只读读取模式（选中 {len(local_faces)} 项）。\n\n"
+                    "如需从 QQ 收藏夹中批量删除这些表情：\n"
+                    "1. 确保该 QQ 号已登录并启动 SnowLuma（当前需匹配 QQ 号 "
+                    f"{selected_uin or '—'}）；\n"
+                    "2. 或将来源切换为「SnowLuma 云端」后选择对应表情执行删除。",
+                )
+                return
+
         reply = QMessageBox.warning(
             self,
             "确认批量删除 QQ 收藏表情",
-            f"即将从当前 QQ 账号收藏夹删除选中的 {len(faces)} 个表情（调用 delete_custom_face）。\n"
+            f"即将从当前 QQ 账号收藏夹删除选中的 {len(target_faces)} 个表情（调用 delete_custom_face）。\n"
             "建议先使用「导出 ZIP」备份后再继续，确认执行删除吗？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
@@ -454,9 +720,14 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.StandardButton.Yes:
             return
         worker = BatchDeleteWorker(
-            self._backend(), self.media_cache, self.config_store, faces, self
+            self._backend(), self.media_cache, self.config_store, target_faces, self
         )
-        self._run_batch_worker("批量删除 QQ 收藏", worker, refresh_qq_on_done=True)
+        self._run_batch_worker("批量删除 QQ 收藏", worker, refresh_qq_on_done=refresh_on_done)
+
+    def _current_export_uin(self) -> str:
+        if self.config_store.get().pull_source == "local_qq":
+            return self.export_zone.current_qq_uin() or self.config_store.get().selected_qq_uin
+        return self._connection.uin if self._connection else ""
 
     def _handle_export_zip(self, faces: list[QQFaceItem]) -> None:
         if not faces or not self._ensure_no_active_job():
@@ -466,7 +737,7 @@ class MainWindow(QMainWindow):
         zip_path, _ = QFileDialog.getSaveFileName(self, "保存导出 ZIP 压缩包", default_path, "ZIP 压缩包 (*.zip)")
         if not zip_path:
             return
-        uin = self._connection.uin if self._connection else ""
+        uin = self._current_export_uin()
         worker = ExportZipWorker(self._backend(), self.media_cache, faces, zip_path, uin=uin, parent=self)
         self._run_batch_worker("打包导出 ZIP", worker, refresh_qq_on_done=False)
 
@@ -483,7 +754,7 @@ class MainWindow(QMainWindow):
         target_dir = dlg.selected_dir()
         if not target_dir:
             return
-        uin = self._connection.uin if self._connection else ""
+        uin = self._current_export_uin()
         worker = ExportDirWorker(
             self._backend(),
             self.media_cache,
@@ -496,22 +767,37 @@ class MainWindow(QMainWindow):
         self._run_batch_worker("导出到本地目录", worker, refresh_qq_on_done=False)
 
     def _send_qq_to_workspace(self, faces: list[QQFaceItem], replace: bool) -> None:
-        staged = [
-            StagedItem(
-                id=f"qq:{f.emoji_id}",
-                source="qq",
-                emoji_id=f.emoji_id,
-                md5=f.md5,
-                desc=f.desc,
-                file_name=f"{f.desc or f.md5[:8]}.png",
-                mime_type="image/unknown",
-                ext="png",
-                size_bytes=0,
-                qq_url=f.url,
-                added_at=time.time(),
-            )
-            for f in faces
-        ]
+        staged: list[StagedItem] = []
+        failed_local = 0
+        for f in faces:
+            if f.source_kind == "local_qq" and f.local_path:
+                try:
+                    raw = read_local_qq_emoji_bytes(f.local_path, category=f.category, convert_apng=True)
+                    base_name = os.path.basename(f.local_path) or f"{f.md5[:8]}.png"
+                    staged_item = self.workspace_store.save_local_bytes(
+                        file_name=base_name,
+                        data=raw,
+                        desc=f.desc,
+                    )
+                    staged.append(staged_item)
+                except Exception:
+                    failed_local += 1
+            else:
+                staged.append(
+                    StagedItem(
+                        id=f"qq:{f.emoji_id}",
+                        source="qq",
+                        emoji_id=f.emoji_id,
+                        md5=f.md5,
+                        desc=f.desc,
+                        file_name=f"{f.desc or f.md5[:8]}.png",
+                        mime_type="image/unknown",
+                        ext="png",
+                        size_bytes=0,
+                        qq_url=f.url,
+                        added_at=time.time(),
+                    )
+                )
         if replace:
             next_items = staged
         else:
@@ -523,7 +809,8 @@ class MainWindow(QMainWindow):
         self._persist_workspace(next_items)
         for item in next_items:
             self._hydrate_staged_thumbnail(item, to_workspace=True)
-        self._show_toast(f"已送入 {len(staged)} 个表情到工作区")
+        suffix = f"（读取失败 {failed_local}）" if failed_local else ""
+        self._show_toast(f"已送入 {len(staged)} 个表情到工作区{suffix}")
 
     def _move_qq_to_front(self, emoji_id: str) -> None:
         try:
@@ -736,20 +1023,28 @@ class MainWindow(QMainWindow):
     def _preview_qq_face(self, face: QQFaceItem) -> None:
         data = self.media_cache.get_cached(face.emoji_id)
         if data is None:
-            try:
-                data = self._backend().fetch_image_bytes(
-                    RawCustomFace(emoji_id=face.emoji_id, md5=face.md5, desc=face.desc, url=face.url)
-                )
-            except Exception:
-                data = None
+            if face.local_path:
+                try:
+                    data = read_local_qq_emoji_bytes(face.local_path, category=face.category, convert_apng=False)
+                except Exception:
+                    data = None
+            else:
+                try:
+                    data = self._backend().fetch_image_bytes(
+                        RawCustomFace(emoji_id=face.emoji_id, md5=face.md5, desc=face.desc, url=face.url)
+                    )
+                except Exception:
+                    data = None
+        is_local = face.source_kind == "local_qq"
+        title_prefix = "本地 QQ 表情" if is_local else "QQ 收藏"
         dlg = LightboxDialog(
-            title=f"QQ 收藏 #{face.order_index + 1}",
+            title=f"{title_prefix} #{face.order_index + 1}",
             image_bytes=data,
             md5=face.md5,
             desc=face.desc,
             emoji_id=face.emoji_id,
-            can_edit_desc=True,
-            on_save_desc=lambda new_desc: self._modify_qq_desc(face.emoji_id, new_desc),
+            can_edit_desc=not is_local,
+            on_save_desc=(lambda new_desc: self._modify_qq_desc(face.emoji_id, new_desc)) if not is_local else None,
             dark=self.config_store.get().theme == "dark",
             parent=self,
         )
@@ -815,11 +1110,16 @@ class MainWindow(QMainWindow):
         return None
 
     def closeEvent(self, event) -> None:
+        self._closing = True
         if self._active_worker is not None and self._active_worker.isRunning():
             self._active_worker.cancel()
-            self._active_worker.wait(2000)
+            self._active_worker.wait(5000)
         for worker in list(self._aux_workers):
+            if hasattr(worker, "requestInterruption"):
+                worker.requestInterruption()
             if hasattr(worker, "isRunning") and worker.isRunning():
-                worker.wait(1000)
-        self._image_pool.waitForDone(1000)
+                if not worker.wait(5000) and hasattr(worker, "setParent"):
+                    worker.setParent(None)
+        self._aux_workers.clear()
+        self._image_pool.waitForDone(3000)
         super().closeEvent(event)

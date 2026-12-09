@@ -1,11 +1,15 @@
+import io
+import json
 import os
 import time
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PIL import Image
 from PySide6.QtWidgets import QApplication
 
+from app.core import local_qq_scanner as scanner
 from app.core.snowluma_client import _render_sample_png
 from app.ui.main_window import MainWindow
 
@@ -81,3 +85,100 @@ def test_desktop_ui_three_zones_and_workflows(tmp_path: Path):
     _pump_until(app, lambda: win.export_zone.grid.grid_model().get_pixmap(win._qq_faces[0].emoji_id) is not None)
 
     win.close()
+    win.deleteLater()
+    app.processEvents()
+
+
+def _encrypted_sample_gif() -> bytes:
+    img = Image.new("RGBA", (18, 18), (220, 60, 140, 255))
+    buf = io.BytesIO()
+    img.save(buf, format="GIF")
+    raw = bytearray(buf.getvalue())
+    for offset in range(0, len(raw), 50):
+        for i in range(offset, min(offset + 20, len(raw))):
+            raw[i] ^= 0xFF
+    return bytes(raw)
+
+
+def test_local_qq_account_dropdown_pull_and_workspace_transfer(tmp_path: Path, monkeypatch):
+    tc_root = tmp_path / "Tencent Files"
+
+    # Offline older account 11111111 with 1 sticker
+    acc1_db = tc_root / "11111111" / "nt_qq" / "nt_db"
+    acc1_db.mkdir(parents=True)
+    (acc1_db / "nt_msg.db").write_bytes(b"db1")
+    acc1_pe = tc_root / "11111111" / "nt_qq" / "nt_data" / "Emoji" / "personal_emoji"
+    acc1_pe.mkdir(parents=True)
+    (acc1_pe / "alpha.png").write_bytes(_render_sample_png((10, 120, 220), (250, 250, 250), 1))
+
+    # Logged-in account 22222222 with 2 personal_emoji + 1 marketface
+    acc2_db = tc_root / "22222222" / "nt_qq" / "nt_db"
+    acc2_db.mkdir(parents=True)
+    (acc2_db / "nt_msg.db").write_bytes(b"db2")
+    acc2_pe = tc_root / "22222222" / "nt_qq" / "nt_data" / "Emoji" / "personal_emoji"
+    acc2_pe.mkdir(parents=True)
+    (acc2_pe / "beta1.png").write_bytes(_render_sample_png((240, 90, 90), (20, 20, 20), 2))
+    (acc2_pe / "beta2.png").write_bytes(_render_sample_png((60, 200, 130), (20, 20, 20), 3))
+    acc2_mf = tc_root / "22222222" / "nt_qq" / "nt_data" / "Emoji" / "marketface" / "setA"
+    acc2_mf.mkdir(parents=True)
+    (acc2_mf / "mf_sticker").write_bytes(_encrypted_sample_gif())
+
+    monkeypatch.setattr(
+        scanner,
+        "find_locking_qq_pid",
+        lambda p: 8888 if "22222222" in str(p) else None,
+    )
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "mode": "snowluma",
+                "pull_source": "local_qq",
+                "tencent_files_dir": str(tc_root),
+                "snowluma_url": "http://127.0.0.1:1",
+                "timeout_ms": 1000,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(data_dir=data_dir, enable_network_lookup=False)
+    win.show()
+
+    # Logged-in QQ account 22222222 should be auto-selected and its 2 personal stickers loaded
+    _pump_until(app, lambda: win.export_zone.user_combo.count() == 2 and len(win._qq_faces) == 2)
+    assert win.export_zone.user_combo.currentData() == "22222222"
+    assert "[已登录]" in win.export_zone.user_combo.currentText()
+    assert win.export_zone.category_combo.currentData() == "personal_emoji"
+    assert not win.offline_banner.isVisible()
+
+    # Switch dropdown to account 11111111 -> loads 1 sticker
+    idx_111 = win.export_zone.user_combo.findData("11111111")
+    assert idx_111 >= 0
+    win.export_zone.user_combo.setCurrentIndex(idx_111)
+    _pump_until(app, lambda: len(win._qq_faces) == 1 and win._qq_faces[0].desc == "alpha")
+
+    # Switch back to 22222222 and change category to marketface
+    idx_222 = win.export_zone.user_combo.findData("22222222")
+    win.export_zone.user_combo.setCurrentIndex(idx_222)
+    _pump_until(app, lambda: len(win._qq_faces) == 2)
+
+    cat_mf = win.export_zone.category_combo.findData("marketface")
+    assert cat_mf >= 0
+    win.export_zone.category_combo.setCurrentIndex(cat_mf)
+    _pump_until(app, lambda: len(win._qq_faces) == 1 and win._qq_faces[0].category == "marketface")
+    _pump_until(app, lambda: win.export_zone.grid.grid_model().get_pixmap(win._qq_faces[0].emoji_id) is not None)
+
+    # Send decrypted marketface sticker into Workspace -> becomes staged local GIF ready for upload
+    win._send_qq_to_workspace(win._qq_faces, replace=True)
+    ws_items = win.workspace_zone.items()
+    assert len(ws_items) == 1
+    assert ws_items[0].source == "local"
+    assert ws_items[0].ext == "gif"
+
+    win.close()
+    win.deleteLater()
+    app.processEvents()

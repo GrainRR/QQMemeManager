@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -14,12 +15,18 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from app.core.models import QQFaceItem
+from app.core.local_qq_scanner import get_category_display_name, list_qq_categories
+from app.core.models import ConnectionStatus, LocalQQAccount, PullSource, QQFaceItem
 from app.ui.meme_grid import GridCardEntry, MemeGridView
 
 
 class ExportZoneWidget(QFrame):
     refresh_requested = Signal()
+    pull_source_changed = Signal(str)  # PullSource
+    qq_account_changed = Signal(str)  # uin
+    qq_category_changed = Signal(str)  # category folder key
+    data_root_selected = Signal(str)  # custom Tencent Files dir
+    rescan_accounts_requested = Signal()
     batch_delete_requested = Signal(list)  # list[QQFaceItem]
     export_zip_requested = Signal(list)  # list[QQFaceItem]
     export_dir_requested = Signal(list)  # list[QQFaceItem]
@@ -37,6 +44,10 @@ class ExportZoneWidget(QFrame):
         self._visible_items: list[QQFaceItem] = []
         self._filter_mode = "all"
         self._expanded = False
+        self._pull_source: PullSource = "local_qq"
+        self._userdata_root: str = ""
+        self._local_accounts: list[LocalQQAccount] = []
+        self._snowluma_status: ConnectionStatus | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -76,12 +87,57 @@ class ExportZoneWidget(QFrame):
         header.addWidget(self.btn_expand)
         root.addLayout(header)
 
-        # SubBar (search + filters + selection helpers)
+        # SubBar (QQ source/account/category + search + filters + selection helpers)
         subbar = QFrame()
         subbar.setObjectName("ZoneSubBar")
         sub_layout = QVBoxLayout(subbar)
         sub_layout.setContentsMargins(12, 8, 12, 8)
         sub_layout.setSpacing(6)
+
+        source_row = QHBoxLayout()
+        source_row.setSpacing(6)
+        lbl_source = QLabel("来源")
+        lbl_source.setObjectName("MutedLabel")
+        self.source_combo = QComboBox()
+        self.source_combo.addItem("本地 QQNT 账号", "local_qq")
+        self.source_combo.addItem("SnowLuma 云端", "snowluma")
+        self.source_combo.addItem("Mock 演示", "mock")
+        self.source_combo.currentIndexChanged.connect(self._on_source_combo_changed)
+
+        self.btn_rescan_accounts = QPushButton("扫描账号")
+        self.btn_rescan_accounts.setProperty("variant", "chip")
+        self.btn_rescan_accounts.setToolTip("重新扫描本地 QQ 登录进程与 Tencent Files 账号")
+        self.btn_rescan_accounts.clicked.connect(self.rescan_accounts_requested.emit)
+
+        self.btn_browse_root = QPushButton("目录...")
+        self.btn_browse_root.setProperty("variant", "chip")
+        self.btn_browse_root.setToolTip("手动指定 QQ Tencent Files 数据目录")
+        self.btn_browse_root.clicked.connect(self._pick_data_root)
+
+        source_row.addWidget(lbl_source)
+        source_row.addWidget(self.source_combo, 1)
+        source_row.addWidget(self.btn_rescan_accounts)
+        source_row.addWidget(self.btn_browse_root)
+        sub_layout.addLayout(source_row)
+
+        account_row = QHBoxLayout()
+        account_row.setSpacing(6)
+        lbl_account = QLabel("账号")
+        lbl_account.setObjectName("MutedLabel")
+        self.user_combo = QComboBox()
+        self.user_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.user_combo.setMinimumContentsLength(10)
+        self.user_combo.currentIndexChanged.connect(self._on_user_combo_changed)
+
+        self.category_combo = QComboBox()
+        self.category_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.category_combo.setMinimumContentsLength(7)
+        self.category_combo.currentIndexChanged.connect(self._on_category_combo_changed)
+
+        account_row.addWidget(lbl_account)
+        account_row.addWidget(self.user_combo, 3)
+        account_row.addWidget(self.category_combo, 2)
+        sub_layout.addLayout(account_row)
 
         search_row = QHBoxLayout()
         self.search_edit = QLineEdit()
@@ -130,7 +186,7 @@ class ExportZoneWidget(QFrame):
         # Grid
         self.grid = MemeGridView(
             enable_reorder=False,
-            empty_hint="暂无已加载的 QQ 表情\n\n点击右上角「从 QQ 拉取」同步云端收藏\n或点击「接收本地导出目录」读取备份",
+            empty_hint="暂无已加载的 QQ 表情\n\n可在上方下拉栏选择已登录 QQ 号与分类\n或点击「从 QQ 拉取」/「接收本地导出目录」",
             parent=self,
         )
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -189,6 +245,196 @@ class ExportZoneWidget(QFrame):
         self._expanded = expanded
         self.btn_expand.setText("还原" if expanded else "全屏")
 
+    def current_pull_source(self) -> str:
+        return str(self.source_combo.currentData() or self._pull_source)
+
+    def current_qq_uin(self) -> str:
+        if self._pull_source != "local_qq":
+            return ""
+        return str(self.user_combo.currentData() or "")
+
+    def current_qq_category(self) -> str:
+        if self._pull_source != "local_qq":
+            return ""
+        return str(self.category_combo.currentData() or "")
+
+    def set_pull_source(self, source: PullSource) -> None:
+        self._pull_source = source
+        with QSignalBlocker(self.source_combo):
+            idx = self.source_combo.findData(source)
+            if idx >= 0:
+                self.source_combo.setCurrentIndex(idx)
+        self._sync_source_controls()
+
+    def set_local_accounts(
+        self,
+        userdata_root: str,
+        accounts: list[LocalQQAccount],
+        selected_uin: str = "",
+        selected_category: str = "personal_emoji",
+    ) -> None:
+        self._userdata_root = userdata_root
+        self._local_accounts = list(accounts)
+        if self._userdata_root:
+            self.btn_browse_root.setToolTip(f"当前目录: {self._userdata_root}\n点击更换 Tencent Files 目录")
+        if self._pull_source == "local_qq":
+            self._populate_local_combos(selected_uin=selected_uin, selected_category=selected_category)
+
+    def update_account_nickname(self, uin: str, nickname: str) -> None:
+        if not nickname:
+            return
+        updated_acc: LocalQQAccount | None = None
+        for acc in self._local_accounts:
+            if acc.uin == uin:
+                acc.nickname = nickname
+                updated_acc = acc
+                break
+        if updated_acc is None or self._pull_source != "local_qq":
+            return
+        with QSignalBlocker(self.user_combo):
+            idx = self.user_combo.findData(uin)
+            if idx >= 0:
+                self.user_combo.setItemText(idx, self._format_account_label(updated_acc))
+
+    def set_snowluma_account(self, status: ConnectionStatus) -> None:
+        self._snowluma_status = status
+        if self._pull_source == "snowluma":
+            self._populate_non_local_combo()
+
+    def _format_account_label(self, acc: LocalQQAccount) -> str:
+        prefix = "● " if acc.is_logged_in else ""
+        suffix = " [已登录]" if acc.is_logged_in else ""
+        if acc.nickname and acc.nickname != acc.uin:
+            body = f"{acc.nickname} ({acc.uin})"
+        else:
+            body = acc.uin
+        return f"{prefix}{body}{suffix}"
+
+    def _format_account_tooltip(self, acc: LocalQQAccount) -> str:
+        parts = [f"QQ 号: {acc.uin}"]
+        if acc.nickname and acc.nickname != acc.uin:
+            parts.append(f"昵称: {acc.nickname}")
+        if acc.is_logged_in:
+            pid_note = f" (PID {acc.pid})" if acc.pid else ""
+            parts.append(f"状态: 当前已在本地 QQNT 登录{pid_note}")
+        else:
+            parts.append("状态: 本地历史账号")
+        if acc.data_root:
+            parts.append(f"目录: {acc.data_root}")
+        return "\n".join(parts)
+
+    def _sync_source_controls(self) -> None:
+        is_local = self._pull_source == "local_qq"
+        self.category_combo.setVisible(is_local)
+        self.btn_rescan_accounts.setVisible(is_local)
+        self.btn_browse_root.setVisible(is_local)
+        if is_local:
+            cur_uin = str(self.user_combo.currentData() or "")
+            cur_cat = str(self.category_combo.currentData() or "personal_emoji")
+            self._populate_local_combos(selected_uin=cur_uin, selected_category=cur_cat)
+        else:
+            self._populate_non_local_combo()
+
+    def _populate_local_combos(self, selected_uin: str = "", selected_category: str = "personal_emoji") -> None:
+        with QSignalBlocker(self.user_combo):
+            self.user_combo.clear()
+            if not self._local_accounts:
+                self.user_combo.addItem("未检测到本地 QQ 账号（可点“目录...”选择）", "")
+                self.user_combo.setEnabled(False)
+                self.user_combo.setToolTip(self._userdata_root or "未找到 Tencent Files 目录")
+            else:
+                self.user_combo.setEnabled(True)
+                for idx, acc in enumerate(self._local_accounts):
+                    self.user_combo.addItem(self._format_account_label(acc), acc.uin)
+                    self.user_combo.setItemData(idx, self._format_account_tooltip(acc), Qt.ItemDataRole.ToolTipRole)
+                target_idx = self.user_combo.findData(selected_uin) if selected_uin else -1
+                if target_idx < 0:
+                    target_idx = 0
+                self.user_combo.setCurrentIndex(target_idx)
+                cur_acc = self._local_accounts[target_idx]
+                self.user_combo.setToolTip(self._format_account_tooltip(cur_acc))
+        self._populate_category_combo(selected_category=selected_category)
+
+    def _populate_category_combo(self, selected_category: str = "personal_emoji") -> None:
+        uin = str(self.user_combo.currentData() or "")
+        categories: list[str] = []
+        for acc in self._local_accounts:
+            if acc.uin == uin:
+                categories = list(acc.categories)
+                break
+        if uin and not categories and self._userdata_root:
+            categories = list_qq_categories(self._userdata_root, uin)
+
+        with QSignalBlocker(self.category_combo):
+            self.category_combo.clear()
+            if not categories:
+                self.category_combo.addItem("无表情分类", "")
+                self.category_combo.setEnabled(False)
+                return
+            self.category_combo.setEnabled(True)
+            for cat in categories:
+                self.category_combo.addItem(get_category_display_name(cat), cat)
+            idx = self.category_combo.findData(selected_category) if selected_category else -1
+            if idx < 0:
+                idx = self.category_combo.findData("personal_emoji")
+            if idx < 0:
+                idx = 0
+            self.category_combo.setCurrentIndex(idx)
+
+    def _populate_non_local_combo(self) -> None:
+        with QSignalBlocker(self.user_combo):
+            self.user_combo.clear()
+            if self._pull_source == "mock":
+                self.user_combo.addItem("● Mock 演示账号 (10001) [演示模式]", "10001")
+                self.user_combo.setToolTip("离线演示账号，不依赖本地 QQ 或 SnowLuma 服务")
+            else:
+                st = self._snowluma_status
+                if st and st.online:
+                    label = f"● {st.nickname} ({st.uin}) [SnowLuma 云端]" if st.nickname else f"● {st.uin} [SnowLuma 云端]"
+                    self.user_combo.addItem(label, st.uin)
+                    self.user_combo.setToolTip(f"已连接 SnowLuma: {label}")
+                else:
+                    self.user_combo.addItem("SnowLuma 未连接（仅可浏览或启动服务后拉取）", "")
+                    self.user_combo.setToolTip(st.message if st else "SnowLuma 服务尚未连接")
+            self.user_combo.setEnabled(False)
+
+    def _on_source_combo_changed(self) -> None:
+        src = str(self.source_combo.currentData() or "local_qq")
+        if src == self._pull_source:
+            return
+        self._pull_source = src  # type: ignore[assignment]
+        self._sync_source_controls()
+        self.pull_source_changed.emit(src)
+
+    def _on_user_combo_changed(self) -> None:
+        if self._pull_source != "local_qq":
+            return
+        uin = str(self.user_combo.currentData() or "")
+        for acc in self._local_accounts:
+            if acc.uin == uin:
+                self.user_combo.setToolTip(self._format_account_tooltip(acc))
+                break
+        prev_cat = str(self.category_combo.currentData() or "personal_emoji")
+        self._populate_category_combo(selected_category=prev_cat)
+        if uin:
+            self.qq_account_changed.emit(uin)
+
+    def _on_category_combo_changed(self) -> None:
+        if self._pull_source != "local_qq":
+            return
+        cat = str(self.category_combo.currentData() or "")
+        if cat:
+            self.qq_category_changed.emit(cat)
+
+    def _pick_data_root(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "选择 QQ Tencent Files 数据目录",
+            self._userdata_root or "",
+        )
+        if chosen:
+            self.data_root_selected.emit(chosen)
+
     def set_faces(self, items: list[QQFaceItem]) -> None:
         self._all_items = list(items)
         self.count_badge.setText(str(len(items)))
@@ -223,18 +469,29 @@ class ExportZoneWidget(QFrame):
             filtered.append(item)
 
         self._visible_items = filtered
-        entries = [
-            GridCardEntry(
-                key=f.emoji_id,
-                title=f.desc,
-                sub_badge="QQ云端",
-                sub_badge_color="#0284C7",
-                extra_badge="重复" if f.is_duplicate else "",
-                extra_badge_color="#D97706",
-                tooltip=f"#{f.order_index + 1} {f.desc or '(无备注)'}\nMD5: {f.md5}\nID: {f.emoji_id}",
+        entries: list[GridCardEntry] = []
+        for f in filtered:
+            if f.source_kind == "local_qq":
+                sub_badge = "本地QQ"
+                sub_badge_color = "#0D9488"
+            elif f.source_kind == "mock":
+                sub_badge = "Mock演示"
+                sub_badge_color = "#D97706"
+            else:
+                sub_badge = "QQ云端"
+                sub_badge_color = "#0284C7"
+            extra_info = f"路径: {f.local_path}" if f.local_path else f"ID: {f.emoji_id}"
+            entries.append(
+                GridCardEntry(
+                    key=f.emoji_id,
+                    title=f.desc,
+                    sub_badge=sub_badge,
+                    sub_badge_color=sub_badge_color,
+                    extra_badge="重复" if f.is_duplicate else "",
+                    extra_badge_color="#D97706",
+                    tooltip=f"#{f.order_index + 1} {f.desc or '(无备注)'}\nMD5: {f.md5}\n{extra_info}",
+                )
             )
-            for f in filtered
-        ]
         self.grid.grid_model().set_items(entries)
         self._update_action_counts()
 
@@ -292,8 +549,12 @@ class ExportZoneWidget(QFrame):
 
         act_preview = QAction("查看大图 / 修改备注", self)
         act_preview.triggered.connect(lambda: self.preview_requested.emit(item))
-        act_front = QAction("在 QQ 收藏夹中置顶", self)
-        act_front.triggered.connect(lambda: self.move_to_front_requested.emit(item.emoji_id))
+        if item.source_kind == "local_qq":
+            act_front = QAction("在 QQ 收藏夹中置顶（仅云端）", self)
+            act_front.setEnabled(False)
+        else:
+            act_front = QAction("在 QQ 收藏夹中置顶", self)
+            act_front.triggered.connect(lambda: self.move_to_front_requested.emit(item.emoji_id))
         act_ws = QAction("送入工作区排序", self)
         act_ws.triggered.connect(lambda: self.send_to_workspace_requested.emit([item], False))
         act_del = QAction("从 QQ 收藏夹删除", self)

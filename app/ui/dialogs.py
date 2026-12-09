@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import io
 from collections.abc import Callable
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt, Signal
-from PySide6.QtGui import QMovie, QPixmap
+from PIL import Image, ImageSequence
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -23,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.core.image_utils import detect_image_format, format_bytes
+from app.core.local_qq_scanner import is_apng_bytes
 from app.core.models import AppConfig, ConnectionStatus
 from app.core.snowluma_client import CustomFaceBackend, MockFaceBackend, SnowLumaHttpBackend
 from app.core.workers import ConnectionCheckWorker, PausableWorker
@@ -209,6 +212,65 @@ class SettingsDialog(QDialog):
         self.accept()
 
 
+class PillowAnimPlayer:
+    """Safe animated GIF/APNG/WebP player backed by Pillow frames + QTimer."""
+
+    def __init__(self, label: QLabel, target_size: QSize, parent=None) -> None:
+        self._label = label
+        self._target = target_size
+        self._frames: list[tuple[QPixmap, int]] = []
+        self._index = 0
+        self._timer = QTimer(parent)
+        self._timer.timeout.connect(self._next)
+
+    def load(self, data: bytes) -> bool:
+        self.stop()
+        try:
+            with Image.open(io.BytesIO(data)) as im:
+                n_frames = int(getattr(im, "n_frames", 1))
+                if n_frames <= 1:
+                    return False
+                frames: list[tuple[QPixmap, int]] = []
+                for idx in range(n_frames):
+                    im.seek(idx)
+                    rgba = im.convert("RGBA")
+                    raw = rgba.tobytes("raw", "RGBA")
+                    qimg = QImage(
+                        raw, rgba.width, rgba.height, rgba.width * 4, QImage.Format.Format_RGBA8888
+                    ).copy()
+                    pix = QPixmap.fromImage(qimg).scaled(
+                        self._target,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    dur = max(int(im.info.get("duration", 80) or 80), 20)
+                    frames.append((pix, dur))
+                self._frames = frames
+                return bool(self._frames)
+        except Exception:
+            return False
+
+    def start(self) -> None:
+        if not self._frames:
+            return
+        self._index = 0
+        self._label.setPixmap(self._frames[0][0])
+        self._timer.start(self._frames[0][1])
+
+    def stop(self) -> None:
+        self._timer.stop()
+        self._frames.clear()
+        self._index = 0
+
+    def _next(self) -> None:
+        if not self._frames:
+            return
+        self._index = (self._index + 1) % len(self._frames)
+        pix, dur = self._frames[self._index]
+        self._label.setPixmap(pix)
+        self._timer.start(dur)
+
+
 class LightboxDialog(QDialog):
     def __init__(
         self,
@@ -226,8 +288,7 @@ class LightboxDialog(QDialog):
         self.setWindowTitle(title)
         self.setMinimumWidth(460)
         self._on_save_desc = on_save_desc
-        self._movie: QMovie | None = None
-        self._movie_buffer: QBuffer | None = None
+        self._anim_player: PillowAnimPlayer | None = None
 
         palette = get_palette(dark)
         root = QVBoxLayout(self)
@@ -247,16 +308,12 @@ class LightboxDialog(QDialog):
 
         if image_bytes:
             fmt = detect_image_format(image_bytes)
-            if fmt.ext == "gif":
-                self._byte_array = QByteArray(image_bytes)
-                self._movie_buffer = QBuffer(self._byte_array, self)
-                self._movie_buffer.open(QIODevice.OpenModeFlag.ReadOnly)
-                self._movie = QMovie(self._movie_buffer, b"gif", self)
-                if self._movie.isValid():
-                    self._movie.setScaledSize(QSize(220, 220))
-                    self.image_label.setMovie(self._movie)
-                    self._movie.start()
-            if self._movie is None or not self._movie.isValid():
+            apng = fmt.ext == "png" and is_apng_bytes(image_bytes)
+            player = PillowAnimPlayer(self.image_label, QSize(260, 240), self)
+            if (fmt.ext in ("gif", "webp") or apng) and player.load(image_bytes):
+                self._anim_player = player
+                self._anim_player.start()
+            else:
                 pix = QPixmap()
                 if pix.loadFromData(image_bytes):
                     scaled = pix.scaled(
@@ -266,7 +323,8 @@ class LightboxDialog(QDialog):
                     )
                     self.image_label.setPixmap(scaled)
 
-            meta_text = f"格式：{fmt.ext.upper()}  |  大小：{format_bytes(len(image_bytes))}"
+            fmt_label = "APNG" if apng else fmt.ext.upper()
+            meta_text = f"格式：{fmt_label}  |  大小：{format_bytes(len(image_bytes))}"
         else:
             meta_text = "图片尚未加载"
 
