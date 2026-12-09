@@ -189,12 +189,13 @@ def test_webui_multi_account_discovery_and_switch(tmp_path: Path) -> None:
         )
         cur_conn = ConnectionStatus(mode="snowluma", online=True, uin="111000111", nickname="QQ号A")
 
-        cands, auth_ok, _hint = sw.gather_snowluma_account_candidates(
+        cands, auth_ok, _hint, resolved_pw = sw.gather_snowluma_account_candidates(
             cfg=cfg,
             current_connection=cur_conn,
             webui_port=webui_port,
         )
         assert auth_ok is True
+        assert resolved_pw == expected_pw
         by_uin = {c.uin: c for c in cands}
         assert by_uin["111000111"].is_current is True
         assert by_uin["222000222"].process_running is True
@@ -233,3 +234,113 @@ def test_webui_multi_account_discovery_and_switch(tmp_path: Path) -> None:
         for es in extra_servers:
             es.shutdown()
             es.server_close()
+
+
+def test_detect_log_password_and_auto_upgrade_must_change_password(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    sl_dir = tmp_path / "SnowLuma"
+    (sl_dir / "logs").mkdir(parents=True)
+
+    # Child log has historical + latest initial credentials; should pick the latest one
+    (data_dir / "snowluma-child.log").write_text(
+        "22:00:00 INFO [WebUI] initial credentials: user=admin password=oldtemp111\n"
+        "22:34:32 INFO [WebUI] initial credentials: user=admin password=80683cbff925ba8a\n",
+        encoding="utf-8",
+    )
+    assert sw.detect_snowluma_webui_password_from_logs(data_dir, sl_dir) == "80683cbff925ba8a"
+
+    state = {
+        "pw": "80683cbff925ba8a",
+        "must_change": True,
+        "token": "tok-temp",
+        "upgraded_to": "",
+    }
+
+    class MustChangeHandler(http.server.BaseHTTPRequestHandler):
+        def _send_json(self, code: int, payload: dict) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _authed(self) -> bool:
+            if self.headers.get("Authorization") != f"Bearer {state['token']}":
+                self._send_json(401, {"message": "unauthorized"})
+                return False
+            return True
+
+        def do_GET(self):
+            if self.path == "/api/auth/state":
+                self._send_json(200, {"initialized": True, "mustChangePassword": state["must_change"]})
+                return
+            if not self._authed():
+                return
+            if state["must_change"]:
+                self._send_json(403, {"status": "failed", "message": "请先修改密码", "mustChangePassword": True})
+                return
+            if self.path == "/api/qq-list":
+                self._send_json(200, {"list": [{"uin": "2546589143", "nickname": "大号"}]})
+                return
+            if self.path == "/api/processes":
+                self._send_json(
+                    200,
+                    {
+                        "list": [
+                            {"pid": 200, "status": "available", "account": {"uin": "3568801195", "nickname": "小号"}},
+                        ]
+                    },
+                )
+                return
+            self._send_json(404, {"message": "not found"})
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            if self.path == "/api/login":
+                if body.get("password") == state["pw"]:
+                    state["token"] = "tok-temp" if state["must_change"] else "tok-perm"
+                    self._send_json(
+                        200,
+                        {"success": True, "token": state["token"], "mustChangePassword": state["must_change"]},
+                    )
+                else:
+                    self._send_json(401, {"success": False, "message": "wrong password"})
+                return
+            if not self._authed():
+                return
+            if self.path == "/api/auth/change-password":
+                if body.get("oldPassword") != state["pw"]:
+                    self._send_json(401, {"success": False})
+                    return
+                state["pw"] = str(body.get("newPassword") or "")
+                state["must_change"] = False
+                state["upgraded_to"] = state["pw"]
+                self._send_json(200, {"success": True, "requireRelogin": True})
+                return
+            self._send_json(404, {"message": "not found"})
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MustChangeHandler)
+    port = int(srv.server_address[1])
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cfg = AppConfig(mode="snowluma", snowluma_dir=str(sl_dir), snowluma_webui_password="")
+        cands, auth_ok, _hint, resolved_pw = sw.gather_snowluma_account_candidates(
+            cfg=cfg,
+            data_dir=data_dir,
+            webui_port=port,
+        )
+        assert auth_ok is True
+        assert state["must_change"] is False
+        assert state["upgraded_to"] != ""
+        assert resolved_pw == state["upgraded_to"]
+        uins = {c.uin for c in cands}
+        assert {"2546589143", "3568801195"} <= uins
+    finally:
+        srv.shutdown()
+        srv.server_close()

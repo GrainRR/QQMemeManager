@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import socket
 import time
@@ -26,6 +27,59 @@ from .snowluma_runtime import (
 def generate_webui_password() -> str:
     """Return a strong password satisfying SnowLuma WebUI policy (upper/lower/digit/symbol, >=10 chars)."""
     return f"SL!a{secrets.token_hex(6)}9Z"
+
+
+_INITIAL_CREDS_RE = re.compile(r"initial credentials:\s*(?:user=\S+\s+)?password=([^\s\r\n]+)")
+
+
+def extract_webui_password_from_log_text(text: str) -> str:
+    """Extract the most recent SnowLuma WebUI initial password printed in log output."""
+    matches = _INITIAL_CREDS_RE.findall(text or "")
+    return matches[-1].strip() if matches else ""
+
+
+def detect_snowluma_webui_password_from_logs(
+    data_dir: str | Path | None = None,
+    snowluma_dir: str | Path | None = None,
+) -> str:
+    """Inspect MemeManager child log and SnowLuma logs for an initial WebUI password."""
+    candidates: list[Path] = []
+    if data_dir:
+        candidates.append(Path(data_dir) / "snowluma-child.log")
+    if snowluma_dir:
+        launch = resolve_snowluma_launch_cmd(snowluma_dir)
+        work_dir = launch[1] if launch else Path(snowluma_dir)
+        for root in (work_dir, Path(snowluma_dir)):
+            logs_dir = root / "logs"
+            if logs_dir.is_dir():
+                log_files = sorted(
+                    logs_dir.glob("*.log"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                candidates.extend(log_files[:3])
+
+    seen: set[Path] = set()
+    for path in candidates:
+        if path in seen or not path.is_file():
+            continue
+        seen.add(path)
+        try:
+            # Read at most the trailing 512 KB to avoid scanning huge historical logs.
+            with open(path, "rb") as fh:
+                fh.seek(0, 2)
+                size = fh.tell()
+                if size > 524288:
+                    fh.seek(-524288, 2)
+                else:
+                    fh.seek(0)
+                text = fh.read().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        pw = extract_webui_password_from_log_text(text)
+        if pw:
+            return pw
+    return ""
 
 
 class SnowLumaWebUIError(RuntimeError):
@@ -123,6 +177,7 @@ class SnowLumaWebUIClient:
             self.base_url = raw.rstrip("/") if raw else f"http://127.0.0.1:{DEFAULT_WEBUI_PORT}"
         self._timeout = timeout_sec
         self._token = ""
+        self.must_change_password = False
 
     def _headers(self) -> dict[str, str]:
         if self._token:
@@ -145,6 +200,8 @@ class SnowLumaWebUIClient:
             raise SnowLumaWebUIError(f"WebUI 响应格式异常 (HTTP {resp.status_code})") from exc
         if not isinstance(payload, dict):
             raise SnowLumaWebUIError(f"WebUI 返回非对象数据 (HTTP {resp.status_code})")
+        if resp.status_code == 403 and payload.get("mustChangePassword"):
+            raise SnowLumaWebUIAuthError(str(payload.get("message") or "请先修改 WebUI 初始密码"))
         if not resp.is_success:
             msg = str(payload.get("message") or payload.get("error") or f"HTTP {resp.status_code}")
             raise SnowLumaWebUIError(msg)
@@ -172,7 +229,18 @@ class SnowLumaWebUIClient:
             msg = str((data or {}).get("message") or "SnowLuma WebUI 登录失败") if isinstance(data, dict) else "登录失败"
             raise SnowLumaWebUIAuthError(msg)
         self._token = token
+        self.must_change_password = bool(data.get("mustChangePassword"))
         return token
+
+    def change_password(self, old_password: str, new_password: str) -> dict[str, Any]:
+        res = self._request_json(
+            "POST",
+            "/api/auth/change-password",
+            json_body={"oldPassword": old_password, "newPassword": new_password},
+        )
+        self._token = ""
+        self.must_change_password = False
+        return res
 
     def get_qq_list(self) -> list[dict[str, Any]]:
         data = self._request_json("GET", "/api/qq-list")
@@ -206,19 +274,71 @@ def _probe_onebot_endpoint(url: str, token: str, timeout_ms: int = 3000) -> Conn
     return SnowLumaHttpBackend(lambda: probe_cfg).check_connection()
 
 
+def _build_password_candidates(
+    cfg: AppConfig,
+    webui_password: str = "",
+    data_dir: str | Path | None = None,
+    snowluma_dir: Path | None = None,
+) -> list[str]:
+    """Build ordered, deduplicated WebUI password candidates from explicit input, config, and logs."""
+    raw = [
+        webui_password.strip(),
+        cfg.snowluma_webui_password.strip(),
+        detect_snowluma_webui_password_from_logs(data_dir=data_dir, snowluma_dir=snowluma_dir),
+    ]
+    out: list[str] = []
+    for item in raw:
+        if item and item not in out:
+            out.append(item)
+    return out
+
+
+def _login_and_ensure_permanent_password(
+    client: SnowLumaWebUIClient,
+    candidates: list[str],
+) -> str:
+    """
+    Log into SnowLuma WebUI with known candidates and upgrade `mustChangePassword` sessions automatically.
+    """
+    if not candidates:
+        raise SnowLumaWebUIAuthError("未找到可用的 SnowLuma WebUI 管理密码")
+
+    last_err: SnowLumaWebUIAuthError | None = None
+    logged_pw = ""
+    for pw in candidates:
+        try:
+            client.login(pw)
+            logged_pw = pw
+            break
+        except SnowLumaWebUIAuthError as exc:
+            last_err = exc
+
+    if not logged_pw:
+        assert last_err is not None
+        raise last_err
+
+    if client.must_change_password:
+        permanent_pw = generate_webui_password()
+        client.change_password(logged_pw, permanent_pw)
+        client.login(permanent_pw)
+        return permanent_pw
+    return logged_pw
+
+
 def gather_snowluma_account_candidates(
     cfg: AppConfig,
     current_connection: ConnectionStatus | None = None,
     local_accounts: list[LocalQQAccount] | None = None,
     snowluma_dir: str | Path | None = None,
+    data_dir: str | Path | None = None,
     webui_port: int | None = None,
     webui_base_url: str | None = None,
     webui_password: str = "",
-) -> tuple[list[SnowLumaAccountCandidate], bool, str]:
+) -> tuple[list[SnowLumaAccountCandidate], bool, str, str]:
     """
     Collect and merge QQ account candidates from SnowLuma WebUI, saved configs, and local QQ files.
 
-    Returns `(candidates, webui_authenticated, hint)`.
+    Returns `(candidates, webui_authenticated, hint, resolved_webui_password)`.
     """
     local_dir = Path(snowluma_dir) if snowluma_dir else detect_snowluma_dir(cfg.snowluma_dir)
     resolved_port = webui_port or read_snowluma_webui_port(local_dir)
@@ -260,14 +380,20 @@ def gather_snowluma_account_candidates(
 
     webui_authenticated = False
     hint = ""
-    password = webui_password.strip() or cfg.snowluma_webui_password.strip()
+    pw_candidates = _build_password_candidates(
+        cfg,
+        webui_password=webui_password,
+        data_dir=data_dir,
+        snowluma_dir=local_dir,
+    )
+    resolved_pw = pw_candidates[0] if pw_candidates else ""
     client = SnowLumaWebUIClient(webui_target, timeout_sec=3.0)
     try:
         client.auth_state()
-        if not password:
+        if not pw_candidates:
             hint = "WebUI 运行中；若需自动扫描未接入的 QQ 进程或自动换号配置端口，请输入 WebUI 管理密码"
         else:
-            client.login(password)
+            resolved_pw = _login_and_ensure_permanent_password(client, pw_candidates)
             webui_authenticated = True
             for item in client.get_qq_list():
                 if not isinstance(item, dict):
@@ -312,7 +438,7 @@ def gather_snowluma_account_candidates(
             c.uin,
         ),
     )
-    return sorted_list, webui_authenticated, hint
+    return sorted_list, webui_authenticated, hint, resolved_pw
 
 
 def _upsert_http_server_config(
@@ -393,6 +519,7 @@ def switch_snowluma_account(
     target_pid: int | None = None,
     webui_password: str = "",
     snowluma_dir: str | Path | None = None,
+    data_dir: str | Path | None = None,
     webui_port: int | None = None,
     webui_base_url: str | None = None,
     progress_cb: Callable[[str], None] | None = None,
@@ -410,7 +537,13 @@ def switch_snowluma_account(
     clean_uin = target_uin.strip()
     local_dir = Path(snowluma_dir) if snowluma_dir else detect_snowluma_dir(cfg.snowluma_dir)
     saved_configs = list_snowluma_onebot_configs(local_dir)
-    effective_pw = webui_password.strip() or cfg.snowluma_webui_password.strip()
+    pw_candidates = _build_password_candidates(
+        cfg,
+        webui_password=webui_password,
+        data_dir=data_dir,
+        snowluma_dir=local_dir,
+    )
+    effective_pw = pw_candidates[0] if pw_candidates else ""
 
     if progress_cb:
         progress_cb(
@@ -429,11 +562,11 @@ def switch_snowluma_account(
 
     resolved_port = webui_port or read_snowluma_webui_port(local_dir)
     client = SnowLumaWebUIClient(webui_base_url or resolved_port, timeout_sec=6.0)
-    if not effective_pw:
+    if not pw_candidates:
         raise SnowLumaWebUIAuthError(
             "目标 QQ 尚未开放独立 OneBot HTTP 端口，请输入 SnowLuma WebUI 管理密码以自动注入并切换账号"
         )
-    client.login(effective_pw)
+    effective_pw = _login_and_ensure_permanent_password(client, pw_candidates)
 
     qq_list = client.get_qq_list()
     connected_uins = {str(x.get("uin") or "").strip() for x in qq_list if isinstance(x, dict)}

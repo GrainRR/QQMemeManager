@@ -496,10 +496,19 @@ def test_upload_zone_target_banner_and_account_switch(tmp_path: Path, monkeypatc
         SnowLumaAccountCandidate(uin="888777666", nickname="测试小号B", is_current=True, snowluma_connected=True),
         SnowLumaAccountCandidate(uin="999000111", nickname="小号C", process_running=True, process_pid=303),
     ]
+    # Clear saved password & write SnowLuma child log to verify automatic password pre-fill & toggle
+    from PySide6.QtWidgets import QLineEdit
+
+    win.config_store.update(snowluma_webui_password="")
+    (win.data_dir / "snowluma-child.log").write_text(
+        "22:34:32 INFO [WebUI] initial credentials: user=admin password=80683cbff925ba8a\n",
+        encoding="utf-8",
+    )
+
     monkeypatch.setattr(
         wk,
         "gather_snowluma_account_candidates",
-        lambda **kwargs: (cands, True, ""),
+        lambda **kwargs: (cands, True, "", "SL!Upgraded99"),
     )
     monkeypatch.setattr(
         wk,
@@ -508,14 +517,26 @@ def test_upload_zone_target_banner_and_account_switch(tmp_path: Path, monkeypatc
             "http://127.0.0.1:3018",
             "tok-c",
             ConnectionStatus(mode="snowluma", online=True, uin="999000111", nickname="小号C"),
-            "SL!Pw123456",
+            "SL!Upgraded99",
         ),
     )
 
     dlg = SnowLumaAccountSwitchDialog(win.config_store, win._connection, parent=win)
     dlg.account_switched.connect(win._on_snowluma_account_switched)
+    # Pre-filled from log immediately upon opening dialog
+    assert dlg.edit_webui_pw.text() == "80683cbff925ba8a"
+    assert dlg.edit_webui_pw.echoMode() == QLineEdit.EchoMode.Password
+    dlg.btn_toggle_pw.click()
+    assert dlg.edit_webui_pw.echoMode() == QLineEdit.EchoMode.Normal
+    dlg.btn_toggle_pw.click()
+    assert dlg.edit_webui_pw.echoMode() == QLineEdit.EchoMode.Password
+
     dlg.show()
     _pump_until(app, lambda: dlg.account_list.count() == 2 and dlg._discover_worker is None)
+
+    # Upgraded permanent password automatically syncs into box and config_store
+    assert dlg.edit_webui_pw.text() == "SL!Upgraded99"
+    assert win.config_store.get().snowluma_webui_password == "SL!Upgraded99"
 
     assert "888777666" in dlg.account_list.item(0).text()
     assert "999000111" in dlg.account_list.item(1).text()

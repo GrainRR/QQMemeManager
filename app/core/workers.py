@@ -31,6 +31,7 @@ from .snowluma_runtime import (
     resolve_snowluma_launch_cmd,
 )
 from .snowluma_webui import (
+    detect_snowluma_webui_password_from_logs,
     gather_snowluma_account_candidates,
     generate_webui_password,
     switch_snowluma_account,
@@ -125,6 +126,13 @@ class EnsureSnowLumaWorker(QThread):
             time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
         return not self.isInterruptionRequested()
 
+    def _sync_webui_password_from_logs(self, local_dir: Path | None) -> None:
+        if self._config_store.get().snowluma_webui_password:
+            return
+        log_pw = detect_snowluma_webui_password_from_logs(self._data_dir, local_dir)
+        if log_pw:
+            self._config_store.update(snowluma_webui_password=log_pw)
+
     def run(self) -> None:
         cfg = self._config_store.get()
         if cfg.mode == "mock":
@@ -157,6 +165,7 @@ class EnsureSnowLumaWorker(QThread):
         # 1. Check if OneBot HTTP is already online
         status = self._snowluma_backend.check_connection()
         if status.online:
+            self._sync_webui_password_from_logs(local_dir)
             self.result_ready.emit(status, True, webui_port, False)
             return
 
@@ -165,6 +174,7 @@ class EnsureSnowLumaWorker(QThread):
 
         # 2. Check if SnowLuma WebUI is already alive (running externally or by us, waiting QQ login)
         if probe_webui_alive(webui_port) or self._process_manager.is_running():
+            self._sync_webui_password_from_logs(local_dir)
             self.result_ready.emit(status, True, webui_port, False)
             return
 
@@ -281,12 +291,14 @@ class EnsureSnowLumaWorker(QThread):
 
             st = self._snowluma_backend.check_connection()
             if st.online:
+                self._sync_webui_password_from_logs(local_dir)
                 self.result_ready.emit(st, True, webui_port, False)
                 return
 
             if not webui_up and probe_webui_alive(webui_port, timeout_sec=1.0):
                 webui_up = True
                 webui_seen_at = time.monotonic()
+                self._sync_webui_password_from_logs(local_dir)
                 self.progress.emit(0, 0, "SnowLuma 已启动，正在等待 QQ 登录接入...")
 
             # Once WebUI is up, allow up to ~6s for auto-hook to bring OneBot online before settling
@@ -294,6 +306,7 @@ class EnsureSnowLumaWorker(QThread):
                 break
 
         if webui_up:
+            self._sync_webui_password_from_logs(local_dir)
             self.result_ready.emit(
                 ConnectionStatus(
                     mode="snowluma",
@@ -860,7 +873,7 @@ class ExportZipWorker(PausableWorker):
 
 
 class DiscoverSnowLumaAccountsWorker(QThread):
-    accounts_ready = Signal(list, bool, str)  # candidates, webui_authenticated, hint
+    accounts_ready = Signal(list, bool, str, str)  # candidates, webui_authenticated, hint, resolved_webui_password
 
     def __init__(
         self,
@@ -886,15 +899,24 @@ class DiscoverSnowLumaAccountsWorker(QThread):
                 _root, local_accounts = detect_qq_accounts(cfg.tencent_files_dir, NicknameCache(self._config_store.data_dir))
             except Exception:
                 local_accounts = []
-        candidates, auth_ok, hint = gather_snowluma_account_candidates(
+        raw_result = gather_snowluma_account_candidates(
             cfg=cfg,
             current_connection=self._current_connection,
             local_accounts=local_accounts,
+            data_dir=self._config_store.data_dir,
             webui_port=self._webui_port,
             webui_password=self._webui_password,
         )
+        if len(raw_result) == 4:
+            candidates, auth_ok, hint, resolved_pw = raw_result
+        else:
+            candidates, auth_ok, hint = raw_result  # type: ignore[misc]
+            resolved_pw = self._webui_password or cfg.snowluma_webui_password
+
+        if resolved_pw and resolved_pw != cfg.snowluma_webui_password:
+            self._config_store.update(snowluma_webui_password=resolved_pw)
         if not self.isInterruptionRequested():
-            self.accounts_ready.emit(candidates, auth_ok, hint)
+            self.accounts_ready.emit(candidates, auth_ok, hint, resolved_pw)
 
 
 class SwitchSnowLumaAccountWorker(QThread):
@@ -926,6 +948,7 @@ class SwitchSnowLumaAccountWorker(QThread):
                 cfg=cfg,
                 target_pid=self._target_pid,
                 webui_password=self._webui_password,
+                data_dir=self._config_store.data_dir,
                 webui_port=self._webui_port,
                 progress_cb=lambda msg: self.progress_note.emit(msg),
             )

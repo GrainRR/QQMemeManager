@@ -29,8 +29,8 @@ from app.core.image_utils import detect_image_format, format_bytes
 from app.core.local_qq_scanner import is_apng_bytes
 from app.core.models import AppConfig, ConnectionStatus, LocalQQAccount
 from app.core.snowluma_client import CustomFaceBackend, MockFaceBackend, SnowLumaHttpBackend
-from app.core.snowluma_runtime import resolve_default_snowluma_install_dir
-from app.core.snowluma_webui import SnowLumaAccountCandidate
+from app.core.snowluma_runtime import detect_snowluma_dir, resolve_default_snowluma_install_dir
+from app.core.snowluma_webui import SnowLumaAccountCandidate, detect_snowluma_webui_password_from_logs
 from app.core.storage import ConfigStore
 from app.core.workers import (
     ConnectionCheckWorker,
@@ -632,15 +632,39 @@ class SnowLumaAccountSwitchDialog(QDialog):
         self.account_list.itemDoubleClicked.connect(lambda _item: self._trigger_switch_selected())
         root.addWidget(self.account_list)
 
+        initial_pw = cfg.snowluma_webui_password.strip()
+        if not initial_pw:
+            initial_pw = detect_snowluma_webui_password_from_logs(
+                data_dir=self._config_store.data_dir,
+                snowluma_dir=detect_snowluma_dir(cfg.snowluma_dir),
+            )
+            if initial_pw:
+                cfg = self._config_store.update(snowluma_webui_password=initial_pw)
+
         form = QFormLayout()
         form.setSpacing(8)
         self.edit_target_uin = QLineEdit()
         self.edit_target_uin.setPlaceholderText("从上方选择，或手动输入目标 QQ 号（留空则重新检测当前连接）")
-        self.edit_webui_pw = QLineEdit(cfg.snowluma_webui_password)
+        pw_row = QHBoxLayout()
+        pw_row.setSpacing(6)
+        self.edit_webui_pw = QLineEdit(initial_pw)
         self.edit_webui_pw.setEchoMode(QLineEdit.EchoMode.Password)
-        self.edit_webui_pw.setPlaceholderText("仅当自动多开接入 QQ 或重配 OneBot 端口时需要（首次托管已自动记住）")
+        self.edit_webui_pw.setPlaceholderText("已自动从托管配置或 SnowLuma 日志填充（也可手动修改）")
+        self.btn_toggle_pw = QPushButton("显示")
+        self.btn_toggle_pw.setCheckable(True)
+        self.btn_toggle_pw.setProperty("variant", "chip")
+        self.btn_toggle_pw.toggled.connect(
+            lambda checked: (
+                self.edit_webui_pw.setEchoMode(
+                    QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+                ),
+                self.btn_toggle_pw.setText("隐藏" if checked else "显示"),
+            )
+        )
+        pw_row.addWidget(self.edit_webui_pw, 1)
+        pw_row.addWidget(self.btn_toggle_pw)
         form.addRow("目标 QQ 号", self.edit_target_uin)
-        form.addRow("WebUI 管理密码", self.edit_webui_pw)
+        form.addRow("WebUI 管理密码", pw_row)
         root.addLayout(form)
 
         self.progress_bar = QProgressBar()
@@ -718,9 +742,11 @@ class SnowLumaAccountSwitchDialog(QDialog):
         worker.accounts_ready.connect(self._on_discovery_ready)
         worker.start()
 
-    def _on_discovery_ready(self, candidates: list, webui_auth: bool, hint: str) -> None:
+    def _on_discovery_ready(self, candidates: list, webui_auth: bool, hint: str, resolved_pw: str = "") -> None:
         self._discover_worker = None
         self._set_busy(False)
+        if resolved_pw and resolved_pw != self.edit_webui_pw.text().strip():
+            self.edit_webui_pw.setText(resolved_pw)
         self._candidates = list(candidates)
         self.account_list.clear()
 
@@ -750,7 +776,9 @@ class SnowLumaAccountSwitchDialog(QDialog):
         if self._candidates:
             self.account_list.setCurrentRow(selected_row)
             if webui_auth:
-                self.status_label.setText(f"已连接 SnowLuma WebUI，共发现 {len(self._candidates)} 个可用账号。")
+                self.status_label.setText(
+                    f"已自动登录 SnowLuma WebUI（管理密码已填充），共发现 {len(self._candidates)} 个可用账号。"
+                )
             else:
                 self.status_label.setText(hint or f"共发现 {len(self._candidates)} 个候选 QQ 账号。")
         else:
