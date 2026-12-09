@@ -454,7 +454,7 @@ def test_workspace_sort_by_name_and_time_toggle(tmp_path: Path):
 def test_upload_zone_target_banner_and_account_switch(tmp_path: Path, monkeypatch):
     from app.core.models import ConnectionStatus
     from app.core.snowluma_client import SnowLumaHttpBackend
-    from app.core.snowluma_runtime import SnowLumaAccountCandidate
+    from app.core.snowluma_webui import SnowLumaAccountCandidate
     from app.ui.dialogs import SnowLumaAccountSwitchDialog
 
     monkeypatch.setattr(SnowLumaHttpBackend, "fetch_custom_face_details", lambda self, count=500: [])

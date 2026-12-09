@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QIODevice, Qt, QThreadPool, QTimer, QUrl
-from PySide6.QtGui import QAction, QDesktopServices, QImage, QKeySequence, QShortcut
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -143,8 +143,39 @@ class MainWindow(QMainWindow):
         root = QVBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
+        root.addWidget(self._build_header_bar())
 
-        # Header Bar
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(12, 10, 12, 10)
+        body_layout.setSpacing(10)
+        body_layout.addWidget(self._build_offline_banner())
+
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.export_zone = ExportZoneWidget(self)
+        self.workspace_zone = WorkspaceZoneWidget(self)
+        self.upload_zone = UploadZoneWidget(self)
+
+        self.splitter.addWidget(self.export_zone)
+        self.splitter.addWidget(self.workspace_zone)
+        self.splitter.addWidget(self.upload_zone)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setStretchFactor(2, 0)
+        body_layout.addWidget(self.splitter, 1)
+
+        self.task_dock = TaskDockPanel(self)
+        self.task_dock.hide()
+        self.task_dock.close_requested.connect(lambda: self._set_task_dock_visible(False))
+        body_layout.addWidget(self.task_dock)
+        root.addWidget(body, 1)
+
+        self.status_bar = self.statusBar()
+        self.status_bar.showMessage("就绪")
+        self._wire_zone_signals()
+
+    def _build_header_bar(self) -> QFrame:
         header = QFrame()
         header.setObjectName("HeaderBar")
         h_layout = QHBoxLayout(header)
@@ -165,7 +196,6 @@ class MainWindow(QMainWindow):
         h_layout.addLayout(brand_box)
         h_layout.addStretch(1)
 
-        # View Mode Switcher
         seg_box = QFrame()
         seg_box.setObjectName("SegmentedBox")
         seg_layout = QHBoxLayout(seg_box)
@@ -188,7 +218,6 @@ class MainWindow(QMainWindow):
         h_layout.addWidget(seg_box)
         h_layout.addStretch(1)
 
-        # Connection Pill + Tools
         self.conn_dot = QLabel("●")
         self.conn_dot.setStyleSheet("color: #94A3B8; font-size: 12px;")
         self.conn_label = QLabel("检测连接中...")
@@ -216,15 +245,9 @@ class MainWindow(QMainWindow):
         h_layout.addWidget(self.btn_tasks)
         h_layout.addWidget(btn_settings)
         h_layout.addWidget(self.btn_theme)
-        root.addWidget(header)
+        return header
 
-        # Body Wrapper
-        body = QWidget()
-        body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(12, 10, 12, 10)
-        body_layout.setSpacing(10)
-
-        # Offline / SnowLuma Auto-Start & Install Helper Banner
+    def _build_offline_banner(self) -> QFrame:
         self.offline_banner = QFrame()
         self.offline_banner.setObjectName("OfflineBanner")
         ob_wrap = QVBoxLayout(self.offline_banner)
@@ -256,36 +279,9 @@ class MainWindow(QMainWindow):
         ob_wrap.addLayout(ob_layout)
         ob_wrap.addWidget(self.snowluma_progress_bar)
         self.offline_banner.hide()
-        body_layout.addWidget(self.offline_banner)
+        return self.offline_banner
 
-        # Three-Zone Splitter
-        self.splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.export_zone = ExportZoneWidget(self)
-        self.workspace_zone = WorkspaceZoneWidget(self)
-        self.upload_zone = UploadZoneWidget(self)
-
-        self.splitter.addWidget(self.export_zone)
-        self.splitter.addWidget(self.workspace_zone)
-        self.splitter.addWidget(self.upload_zone)
-        self.splitter.setChildrenCollapsible(False)
-        self.splitter.setStretchFactor(0, 0)
-        self.splitter.setStretchFactor(1, 1)
-        self.splitter.setStretchFactor(2, 0)
-        body_layout.addWidget(self.splitter, 1)
-
-        # Collapsible Bottom Task Monitor
-        self.task_dock = TaskDockPanel(self)
-        self.task_dock.hide()
-        self.task_dock.close_requested.connect(lambda: self._set_task_dock_visible(False))
-        body_layout.addWidget(self.task_dock)
-
-        root.addWidget(body, 1)
-
-        # Status Bar Toast
-        self.status_bar = self.statusBar()
-        self.status_bar.showMessage("就绪")
-
-        # Wire Zone Signals
+    def _wire_zone_signals(self) -> None:
         self.export_zone.refresh_requested.connect(self._fetch_qq_faces)
         self.export_zone.pull_source_changed.connect(self._on_pull_source_changed)
         self.export_zone.qq_account_changed.connect(self._on_qq_account_changed)
@@ -1105,27 +1101,36 @@ class MainWindow(QMainWindow):
     def _persist_workspace(self, items: list[StagedItem]) -> None:
         self.workspace_store.set_workspace_items(items)
 
-    def _add_files_to_workspace(self, file_paths: list[str]) -> None:
-        current = self.workspace_zone.items()
-        existing_md5s = {x.md5 for x in current}
-        added: list[StagedItem] = []
+    def _ingest_files_to_staged(self, file_paths: list[str]) -> tuple[list[StagedItem], int]:
+        items: list[StagedItem] = []
         failed = 0
         for p in file_paths:
             try:
                 path_obj = Path(p)
                 raw = path_obj.read_bytes()
                 mtime = path_obj.stat().st_mtime
-                item = self.workspace_store.save_local_bytes(os.path.basename(p), raw, added_at=mtime)
-                if item.md5 not in existing_md5s:
-                    existing_md5s.add(item.md5)
-                    added.append(item)
+                items.append(self.workspace_store.save_local_bytes(os.path.basename(p), raw, added_at=mtime))
             except Exception:
                 failed += 1
+        return items, failed
+
+    def _hydrate_batch_thumbnails(self, items: list[StagedItem] | list[UploadQueueItem], *, to_workspace: bool) -> None:
+        for item in items:
+            self._hydrate_staged_thumbnail(item, to_workspace=to_workspace)
+
+    def _add_files_to_workspace(self, file_paths: list[str]) -> None:
+        current = self.workspace_zone.items()
+        existing_md5s = {x.md5 for x in current}
+        staged, failed = self._ingest_files_to_staged(file_paths)
+        added: list[StagedItem] = []
+        for item in staged:
+            if item.md5 not in existing_md5s:
+                existing_md5s.add(item.md5)
+                added.append(item)
         next_items = current + added
         self.workspace_zone.set_items(next_items)
         self._persist_workspace(next_items)
-        for item in added:
-            self._hydrate_staged_thumbnail(item, to_workspace=True)
+        self._hydrate_batch_thumbnails(added, to_workspace=True)
         self._show_toast(f"已添加 {len(added)} 张图片到工作区" + (f"（跳过/失败 {failed}）" if failed else ""))
 
     def _scan_dir_to_workspace(self, folder_path: str) -> None:
@@ -1140,8 +1145,7 @@ class MainWindow(QMainWindow):
         next_items = current + added
         self.workspace_zone.set_items(next_items)
         self._persist_workspace(next_items)
-        for item in added:
-            self._hydrate_staged_thumbnail(item, to_workspace=True)
+        self._hydrate_batch_thumbnails(added, to_workspace=True)
         self._show_toast(f"已从目录加载 {len(added)} 张图片到工作区（跳过非图片 {skipped} 项）")
 
     def _handle_sync_order_to_qq(self) -> None:
@@ -1206,20 +1210,12 @@ class MainWindow(QMainWindow):
         self.workspace_store.set_upload_queue(items)
 
     def _add_files_to_upload(self, file_paths: list[str]) -> None:
-        added: list[UploadQueueItem] = []
-        failed = 0
-        for p in file_paths:
-            try:
-                raw = Path(p).read_bytes()
-                staged = self.workspace_store.save_local_bytes(os.path.basename(p), raw)
-                added.append(UploadQueueItem.from_staged(staged, f"up:{staged.id}"))
-            except Exception:
-                failed += 1
+        staged, failed = self._ingest_files_to_staged(file_paths)
+        added = [UploadQueueItem.from_staged(s, f"up:{s.id}") for s in staged]
         next_queue = self.upload_zone.items() + added
         self.upload_zone.set_items(next_queue)
         self._persist_upload_queue(next_queue)
-        for item in added:
-            self._hydrate_staged_thumbnail(item, to_workspace=False)
+        self._hydrate_batch_thumbnails(added, to_workspace=False)
         self._show_toast(f"已加入 {len(added)} 张图片到上传队列" + (f"（失败 {failed}）" if failed else ""))
 
     def _scan_dir_to_upload(self, folder_path: str) -> None:
@@ -1232,8 +1228,7 @@ class MainWindow(QMainWindow):
         next_queue = self.upload_zone.items() + added
         self.upload_zone.set_items(next_queue)
         self._persist_upload_queue(next_queue)
-        for item in added:
-            self._hydrate_staged_thumbnail(item, to_workspace=False)
+        self._hydrate_batch_thumbnails(added, to_workspace=False)
         self._show_toast(f"已从目录加载 {len(added)} 张图片到上传队列（跳过非图片 {skipped} 项）")
 
     def _handle_start_upload(self, skip_dup: bool, preserve_order: bool, verify: bool) -> None:

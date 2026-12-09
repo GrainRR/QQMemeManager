@@ -54,13 +54,6 @@ def md5_from_emoji_id(emoji_id: str) -> str | None:
     return None
 
 
-def fallback_url_for_emoji_id(emoji_id: str) -> str | None:
-    parts = emoji_id.split("_")
-    if parts and parts[0].isdigit() and md5_from_emoji_id(emoji_id):
-        return f"https://p.qpic.cn/qq_expression/{parts[0]}/{emoji_id}/0"
-    return None
-
-
 def sanitize_filename_segment(raw: str, fallback: str = "meme") -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw)
     cleaned = re.sub(r"\s+", " ", cleaned).strip().rstrip(". ")

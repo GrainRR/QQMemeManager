@@ -6,6 +6,7 @@ __pycache__/
 build/
 dist/
 data/
+MemeManagerData/
 exports/
 SnowLuma/
 SnowLuma.staging/

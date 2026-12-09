@@ -20,18 +20,19 @@ from .models import ConnectionStatus, LocalQQAccount, QQFaceItem, UploadQueueIte
 from .reorder_planner import compute_move_to_front_plan
 from .snowluma_client import CustomFaceBackend, MockFaceBackend, RawCustomFace, SnowLumaHttpBackend
 from .snowluma_runtime import (
-    SnowLumaAccountCandidate,
     SnowLumaProcessManager,
     detect_snowluma_dir,
     ensure_snowluma_onebot_config,
-    gather_snowluma_account_candidates,
-    generate_webui_password,
     install_snowluma_into_dir,
     parse_url_host_port,
     probe_webui_alive,
     read_snowluma_webui_port,
     resolve_default_snowluma_install_dir,
     resolve_snowluma_launch_cmd,
+)
+from .snowluma_webui import (
+    gather_snowluma_account_candidates,
+    generate_webui_password,
     switch_snowluma_account,
 )
 from .storage import ConfigStore, MediaCache, WorkspaceStore, build_export_filename, write_zip_archive

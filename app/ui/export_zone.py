@@ -295,9 +295,6 @@ class ExportZoneWidget(QFrame):
         self._expanded = expanded
         self.btn_expand.setText("还原" if expanded else "全屏")
 
-    def current_pull_source(self) -> str:
-        return str(self.source_combo.currentData() or self._pull_source)
-
     def current_qq_uin(self) -> str:
         if self._pull_source != "local_qq":
             return ""
@@ -495,9 +492,6 @@ class ExportZoneWidget(QFrame):
 
     def set_image_bytes(self, emoji_id: str, data: bytes) -> None:
         self.grid.grid_model().set_pixmap_bytes(emoji_id, data)
-
-    def get_image_bytes_or_none(self, emoji_id: str):
-        return self.grid.grid_model().get_pixmap(emoji_id)
 
     def _set_filter_mode(self, mode: str) -> None:
         self._filter_mode = mode

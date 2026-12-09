@@ -3,7 +3,7 @@ from __future__ import annotations
 import io
 from collections.abc import Callable
 
-from PIL import Image, ImageSequence
+from PIL import Image
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QImage, QPixmap
 from PySide6.QtWidgets import (
@@ -23,14 +23,14 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QVBoxLayout,
-    QWidget,
 )
 
 from app.core.image_utils import detect_image_format, format_bytes
 from app.core.local_qq_scanner import is_apng_bytes
 from app.core.models import AppConfig, ConnectionStatus, LocalQQAccount
 from app.core.snowluma_client import CustomFaceBackend, MockFaceBackend, SnowLumaHttpBackend
-from app.core.snowluma_runtime import SnowLumaAccountCandidate, resolve_default_snowluma_install_dir
+from app.core.snowluma_runtime import resolve_default_snowluma_install_dir
+from app.core.snowluma_webui import SnowLumaAccountCandidate
 from app.core.storage import ConfigStore
 from app.core.workers import (
     ConnectionCheckWorker,
