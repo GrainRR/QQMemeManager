@@ -10,8 +10,7 @@ from app.ui.main_window import MainWindow
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="MemeManager QQNT 表情包管理工具")
-    parser.add_argument("--mock", action="store_true", help="以本地 Mock 演示模式启动")
+    parser = argparse.ArgumentParser(description="QQMemeManager · QQNT 表情包管理工具")
     parser.add_argument("--data-dir", type=str, default="", help="指定本地数据存储目录")
     args, qt_args = parser.parse_known_args(sys.argv[1:])
 
@@ -21,7 +20,6 @@ def main() -> int:
 
     window = MainWindow(
         data_dir=Path(args.data_dir) if args.data_dir else None,
-        initial_mode="mock" if args.mock else None,
     )
     window.showMaximized()
     return app.exec()

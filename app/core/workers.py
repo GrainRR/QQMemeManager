@@ -18,7 +18,7 @@ from .local_qq_scanner import (
 )
 from .models import ConnectionStatus, LocalQQAccount, QQFaceItem, UploadQueueItem
 from .reorder_planner import compute_move_to_front_plan
-from .snowluma_client import CustomFaceBackend, MockFaceBackend, RawCustomFace, SnowLumaHttpBackend
+from .snowluma_client import CustomFaceBackend, RawCustomFace, SnowLumaHttpBackend
 from .snowluma_runtime import (
     SnowLumaProcessManager,
     detect_snowluma_dir,
@@ -135,10 +135,6 @@ class EnsureSnowLumaWorker(QThread):
 
     def run(self) -> None:
         cfg = self._config_store.get()
-        if cfg.mode == "mock":
-            self.result_ready.emit(MockFaceBackend(seed_samples=True).check_connection(), False, 5099, False)
-            return
-
         host, http_port = parse_url_host_port(cfg.snowluma_url, default_port=3000)
         local_dir = detect_snowluma_dir(cfg.snowluma_dir)
         webui_port = read_snowluma_webui_port(local_dir)
@@ -358,7 +354,7 @@ class FetchQQFacesWorker(QThread):
                     url=r.url,
                     order_index=idx,
                     is_duplicate=bool(r.md5 and md5_counts.get(r.md5, 0) > 1),
-                    source_kind="snowluma" if r.url.startswith("http") else "mock",
+                    source_kind="snowluma",
                 )
                 for idx, r in enumerate(raw_list)
             ]
@@ -991,3 +987,45 @@ class SwitchSnowLumaAccountWorker(QThread):
                     ConnectionStatus(mode="snowluma", online=False, message=str(exc)),
                     self._webui_password or cfg.snowluma_webui_password,
                 )
+
+
+class CheckAppUpdateWorker(QThread):
+    check_finished = Signal(bool, object)  # ok, AppUpdateInfo | error_str
+
+    def run(self) -> None:
+        from .app_updater import check_latest_app_release
+
+        try:
+            info = check_latest_app_release()
+            if not self.isInterruptionRequested():
+                self.check_finished.emit(True, info)
+        except Exception as exc:
+            if not self.isInterruptionRequested():
+                self.check_finished.emit(False, str(exc))
+
+
+class DownloadAppUpdateWorker(QThread):
+    progress = Signal(int, int, str)
+    download_finished = Signal(bool, str, bool)  # ok, downloaded_path_or_err, self_replace
+
+    def __init__(self, info, data_dir: Path, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._info = info
+        self._data_dir = Path(data_dir)
+
+    def run(self) -> None:
+        from .app_updater import download_app_update, resolve_update_target_path
+
+        try:
+            target_path, self_replace = resolve_update_target_path(self._info.asset_name, self._data_dir)
+            result = download_app_update(
+                self._info,
+                target_path,
+                progress_cb=lambda cur, tot, msg: self.progress.emit(cur, tot, msg),
+                cancel_check=self.isInterruptionRequested,
+            )
+            if not self.isInterruptionRequested():
+                self.download_finished.emit(True, str(result), self_replace)
+        except Exception as exc:
+            if not self.isInterruptionRequested():
+                self.download_finished.emit(False, str(exc), False)

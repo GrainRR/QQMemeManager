@@ -7,18 +7,21 @@ from pathlib import Path
 
 from app.core.models import AppConfig
 from app.core.reorder_planner import compute_move_to_front_plan
-from app.core.snowluma_client import MockFaceBackend, SnowLumaHttpBackend, _render_sample_png
+from app.core.snowluma_client import SnowLumaHttpBackend
 from app.core.storage import ConfigStore, MediaCache, WorkspaceStore, scan_local_directory, write_zip_archive
+from tests.fake_backend import FakeFaceBackend, render_sample_png
 
 
-def test_mock_backend_and_storage_roundtrip(tmp_path: Path):
+def test_fake_backend_and_storage_roundtrip(tmp_path: Path):
     data_dir = tmp_path / "data"
-    cfg_store = ConfigStore(data_dir, {"mode": "mock"})
-    assert cfg_store.get().mode == "mock"
+    # Legacy mock mode/pull_source values cleanly normalize to supported snowluma / local_qq
+    cfg_store = ConfigStore(data_dir, {"mode": "mock", "pull_source": "mock"})
+    assert cfg_store.get().mode == "snowluma"
+    assert cfg_store.get().pull_source == "local_qq"
 
     ws_store = WorkspaceStore(data_dir)
     cache = MediaCache(data_dir)
-    backend = MockFaceBackend(seed_samples=True)
+    backend = FakeFaceBackend(seed_samples=True)
 
     faces = backend.fetch_custom_face_details(100)
     assert len(faces) == 8
@@ -30,7 +33,7 @@ def test_mock_backend_and_storage_roundtrip(tmp_path: Path):
         records.append((idx, f.emoji_id, f.md5, f.desc, raw))
 
     zip_path = tmp_path / "export.zip"
-    count = write_zip_archive(str(zip_path), records, uin="10001")
+    count = write_zip_archive(str(zip_path), records, uin=backend.uin)
     assert count == 3
 
     extract_dir = tmp_path / "extracted"
@@ -51,7 +54,7 @@ def test_mock_backend_and_storage_roundtrip(tmp_path: Path):
     assert [f.emoji_id for f in after_reorder] == reversed_ids
 
     # Upload new sticker
-    new_png = _render_sample_png((10, 200, 100), (20, 20, 20), 2)
+    new_png = render_sample_png((10, 200, 100), (20, 20, 20), 2)
     b64 = "base64://" + base64.b64encode(new_png).decode("ascii")
     new_id = backend.add_custom_face(b64, "测试新增")
     after_upload = backend.fetch_custom_face_details(100)

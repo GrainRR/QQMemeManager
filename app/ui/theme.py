@@ -188,6 +188,59 @@ def build_stylesheet(dark: bool) -> str:
         font-size: 11px;
         font-weight: 600;
     }}
+    QFrame#UpdateHeroCard {{
+        background-color: {"rgba(14, 165, 233, 0.10)" if dark else "rgba(2, 132, 199, 0.06)"};
+        border: 1px solid {"rgba(56, 189, 248, 0.42)" if dark else "rgba(2, 132, 199, 0.35)"};
+        border-radius: 14px;
+    }}
+    QLabel#AboutSectionLabel {{
+        color: {p.text_primary};
+        font-size: 14px;
+        font-weight: 700;
+        padding-left: 2px;
+    }}
+    QLabel#AboutCardTitle {{
+        color: {p.text_primary};
+        font-size: 15px;
+        font-weight: 700;
+    }}
+    QLabel#AboutHeroTitle {{
+        color: {p.text_primary};
+        font-size: 20px;
+        font-weight: 700;
+    }}
+    QLabel#AboutAuthorTitle {{
+        color: {p.text_primary};
+        font-size: 16px;
+        font-weight: 700;
+    }}
+    QLabel#VersionPill {{
+        background-color: {btn_sec_bg};
+        border: 1px solid {p.border_strong};
+        color: {p.text_secondary};
+        border-radius: 9px;
+        padding: 2px 8px;
+        font-size: 11px;
+        font-weight: 600;
+    }}
+    QLabel#UpdateBadgeNew {{
+        background-color: rgba(245, 158, 11, 0.18);
+        border: 1px solid rgba(245, 158, 11, 0.45);
+        color: {"#FCD34D" if dark else "#B45309"};
+        border-radius: 9px;
+        padding: 2px 8px;
+        font-size: 11px;
+        font-weight: 700;
+    }}
+    QLabel#UpdateBadgeOk {{
+        background-color: rgba(16, 185, 129, 0.18);
+        border: 1px solid rgba(16, 185, 129, 0.45);
+        color: {"#34D399" if dark else "#047857"};
+        border-radius: 9px;
+        padding: 2px 8px;
+        font-size: 11px;
+        font-weight: 700;
+    }}
     QFrame#TaskDock {{
         background-color: {p.panel_bg};
         border: 1px solid {p.border};

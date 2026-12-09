@@ -1,16 +1,15 @@
 # QQMemeManager · QQNT 表情包工坊（原生桌面版）
 
-基于 **Python + PySide6 (Qt 6)** 实现的纯原生 Windows 桌面图形化工具（非网页版），结合 **QQNT 本地数据目录直读** 与 [SnowLuma](https://github.com/TomyJan/SnowLuma) 的 OneBot v11 / WebUI 接口，一站式管理 QQ 收藏表情的导出备份、拖拽排序、批量清理与有序导入，可独立打包为单文件 `MemeManager.exe`。
+一个使用 **Python + PySide6 (Qt 6)** 设计并构建的现代化 QQNT 表情包管理工具，支持多源拉取导出、拖拽排序、批量清理与有序导入。结合 **QQNT 本地数据目录直读** 与 [SnowLuma](https://github.com/TomyJan/SnowLuma) 的 OneBot v11 / WebUI 接口，可独立打包为单文件 `MemeManager.exe`（当前版本 `v0.3.0`）。
 
 ---
 
 ## 核心功能
 
 ### 1. 导出区（多源拉取 · 导出备份 · 批量删除）
-- **三种拉取来源自由切换**：
+- **双源拉取自由切换**：
   - **本地 QQNT 账号**：参考 [QQFavoriteExtract](https://github.com/VanillaNahida/QQFavoriteExtract) 思路自动探测 `UserDataInfo.ini` 与已登录 QQNT 账号，支持顶部下拉框切换 QQ 账号与表情分类（`personal_emoji`、`marketface` 等），支持 APNG 转 GIF、MarketFace `.gif` XOR 解密还原及昵称查询缓存。
   - **SnowLuma 云端**：通过 `fetch_custom_face_detail` 拉取云端收藏，支持备注修改（`modify_custom_face`）、单项置顶（`move_custom_face_to_front`）及批量删除（`delete_custom_face`）。
-  - **Mock 本地演示**：无需登录 QQ 或启动 SnowLuma 即可完整体验核心流程（也可用命令行 `--mock` 启动）。
 - **实时拉取进度条**：拉取与解码缩略图期间实时显示进度条与百分比，完成后自动隐藏。
 - **检索与批量选择**：支持关键词搜索、状态筛选（`全部` / `无备注` / `重复MD5`），支持**按住 Ctrl 进行多选**、Shift 连选、框选及「全选 / 反选 / 选重复 / 清空选」。
 - **导入导出联动**：支持导出 `.zip` 压缩包或本地目录（自动生成编号文件名与 `manifest.json` 清单），也可直接读取本地导出目录恢复排序与备注送入工作区。
@@ -34,6 +33,10 @@
   - 单 QQ 切号可直接点击「重新检测当前连接」；多开 QQ 场景选中目标 QQ 后自动通过 WebUI 注入进程、分配无冲突端口并热重载接入；
   - 支持自动从配置与 SnowLuma 日志读取、填充并自动升级 `mustChangePassword` 初始管理密码，内置「显示 / 隐藏」切换。
 
+### 5. 「关于本项目」与在线自动更新
+- 顶部视图切换栏提供独立的 **「关于本项目」** 页面，置顶展示**检查更新与在线升级卡片**，支持自动对比 GitHub Releases 最新版本、带镜像回退的后台下载进度展示，并在下载新版 `MemeManager.exe` 后自动替换重启更新。
+- 页面同时展示当前版本、技术栈、作者主页（[GrainRR](https://github.com/GrainRR)）、[项目仓库](https://github.com/GrainRR/QQMemeManager) 与 Releases / 反馈快捷入口。
+
 ---
 
 ## 快速使用（Windows 发行版）
@@ -50,19 +53,21 @@
 ```text
 QQMemeManager/
 ├── app/
-│   ├── main.py                 # 应用入口（支持 --mock / --data-dir）
+│   ├── main.py                 # 应用入口（支持 --data-dir）
 │   ├── core/
+│   │   ├── app_updater.py      # 版本元信息、GitHub Releases 检查与 EXE 自更新
 │   │   ├── image_utils.py      # 图片格式识别、MD5 与安全文件名处理
 │   │   ├── local_qq_scanner.py # QQNT 本地账号扫描、表情读取与 APNG/MarketFace 解码
 │   │   ├── models.py           # 配置、账号、工作区与队列数据模型
 │   │   ├── reorder_planner.py  # 最少置顶步数排序规划算法
-│   │   ├── snowluma_client.py  # OneBot custom_face HTTP 后端与 Mock 后端
+│   │   ├── snowluma_client.py  # OneBot custom_face HTTP 后端客户端
 │   │   ├── snowluma_runtime.py # SnowLuma 运行时探测、自动下载安装与进程托管
 │   │   ├── snowluma_webui.py   # SnowLuma WebUI 鉴权、日志密码提取与多账号切换
 │   │   ├── storage.py          # 配置持久化、媒体缓存、工作区存储与 ZIP 打包
 │   │   └── workers.py          # PySide6 QThread 后台任务工人
 │   └── ui/
-│       ├── main_window.py      # 主窗口布局与三区工作台联动
+│       ├── main_window.py      # 主窗口布局、导航切换与三区工作台联动
+│       ├── about_page.py       # 「关于本项目」页面（置顶在线更新、项目简介与作者信息）
 │       ├── export_zone.py      # 导出区面板
 │       ├── workspace_zone.py   # 工作区面板（排序、缩放、拖拽编排）
 │       ├── upload_zone.py      # 上传区面板
@@ -70,7 +75,7 @@ QQMemeManager/
 │       ├── dialogs.py          # 设置、换号、大图/动图预览、导出与任务监控弹窗
 │       └── theme.py            # 深色 / 浅色主题样式与自绘图标
 ├── assets/                     # 应用图标与 UI 静态资源
-├── tests/                      # 单元测试与 PySide6 桌面端集成测试
+├── tests/                      # 单元测试（含 fake_backend / app_updater）与 PySide6 集成测试
 ├── MemeManager.spec            # PyInstaller 单文件打包配置
 ├── pyproject.toml              # 项目元信息与 pytest 配置
 └── requirements.txt            # Python 依赖清单
@@ -84,9 +89,8 @@ QQMemeManager/
 # 1. 安装依赖（需 Python >= 3.11）
 pip install -r requirements.txt
 
-# 2. 源码运行（或带 --mock 进入本地演示模式）
+# 2. 源码运行
 python -m app.main
-python -m app.main --mock
 
 # 3. 运行全套单元与桌面 UI 测试
 python -m pytest -v

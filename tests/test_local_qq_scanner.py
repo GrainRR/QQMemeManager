@@ -6,7 +6,7 @@ from pathlib import Path
 from PIL import Image
 
 from app.core import local_qq_scanner as scanner
-from app.core.snowluma_client import _render_sample_png
+from tests.fake_backend import render_sample_png as _render_sample_png
 
 
 def _make_sample_gif_bytes(frames: int = 2) -> bytes:

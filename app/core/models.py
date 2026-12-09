@@ -3,8 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-BackendMode = Literal["snowluma", "mock"]
-PullSource = Literal["local_qq", "snowluma", "mock"]
+BackendMode = Literal["snowluma"]
+PullSource = Literal["local_qq", "snowluma"]
 ItemSource = Literal["qq", "local"]
 UploadStatus = Literal["pending", "uploading", "success", "skipped", "failed"]
 

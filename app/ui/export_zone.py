@@ -100,7 +100,6 @@ class ExportZoneWidget(QFrame):
         self.source_combo = QComboBox()
         self.source_combo.addItem("本地 QQNT 账号", "local_qq")
         self.source_combo.addItem("SnowLuma 云端", "snowluma")
-        self.source_combo.addItem("Mock 演示", "mock")
         self.source_combo.currentIndexChanged.connect(self._on_source_combo_changed)
 
         self.btn_rescan_accounts = QPushButton("扫描账号")
@@ -436,18 +435,14 @@ class ExportZoneWidget(QFrame):
     def _populate_non_local_combo(self) -> None:
         with QSignalBlocker(self.user_combo):
             self.user_combo.clear()
-            if self._pull_source == "mock":
-                self.user_combo.addItem("● Mock 演示账号 (10001) [演示模式]", "10001")
-                self.user_combo.setToolTip("离线演示账号，不依赖本地 QQ 或 SnowLuma 服务")
+            st = self._snowluma_status
+            if st and st.online:
+                label = f"● {st.nickname} ({st.uin}) [SnowLuma 云端]" if st.nickname else f"● {st.uin} [SnowLuma 云端]"
+                self.user_combo.addItem(label, st.uin)
+                self.user_combo.setToolTip(f"已连接 SnowLuma: {label}")
             else:
-                st = self._snowluma_status
-                if st and st.online:
-                    label = f"● {st.nickname} ({st.uin}) [SnowLuma 云端]" if st.nickname else f"● {st.uin} [SnowLuma 云端]"
-                    self.user_combo.addItem(label, st.uin)
-                    self.user_combo.setToolTip(f"已连接 SnowLuma: {label}")
-                else:
-                    self.user_combo.addItem("SnowLuma 未连接（仅可浏览或启动服务后拉取）", "")
-                    self.user_combo.setToolTip(st.message if st else "SnowLuma 服务尚未连接")
+                self.user_combo.addItem("SnowLuma 未连接（仅可浏览或启动服务后拉取）", "")
+                self.user_combo.setToolTip(st.message if st else "SnowLuma 服务尚未连接")
             self.user_combo.setEnabled(False)
 
     def _on_source_combo_changed(self) -> None:
@@ -523,9 +518,6 @@ class ExportZoneWidget(QFrame):
             if f.source_kind == "local_qq":
                 sub_badge = "本地QQ"
                 sub_badge_color = "#0D9488"
-            elif f.source_kind == "mock":
-                sub_badge = "Mock演示"
-                sub_badge_color = "#D97706"
             else:
                 sub_badge = "QQ云端"
                 sub_badge_color = "#0284C7"

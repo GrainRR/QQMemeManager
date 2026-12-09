@@ -181,12 +181,8 @@ class UploadZoneWidget(QFrame):
 
     def set_target_account(self, status: ConnectionStatus | None) -> None:
         if status and status.online:
-            if status.mode == "mock":
-                who = f"Mock 演示 ({status.uin})" if status.uin else "Mock 演示"
-                self.target_label.setText(f"将导入已登录账号「{who}」的模拟 QQ 收藏")
-            else:
-                who = f"{status.nickname} ({status.uin})" if status.nickname else (status.uin or "当前 QQ")
-                self.target_label.setText(f"将导入已登录账号「{who}」的 QQ 收藏")
+            who = f"{status.nickname} ({status.uin})" if status.nickname else (status.uin or "当前 QQ")
+            self.target_label.setText(f"将导入已登录账号「{who}」的 QQ 收藏")
         else:
             self.target_label.setText(
                 "将导入已登录账号的 QQ 收藏（当前未连接，可点击右上角「换号」或「重连」）"

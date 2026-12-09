@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 from app.core.image_utils import detect_image_format, format_bytes
 from app.core.local_qq_scanner import is_apng_bytes
 from app.core.models import AppConfig, ConnectionStatus, LocalQQAccount
-from app.core.snowluma_client import CustomFaceBackend, MockFaceBackend, SnowLumaHttpBackend
+from app.core.snowluma_client import SnowLumaHttpBackend
 from app.core.snowluma_runtime import detect_snowluma_dir, resolve_default_snowluma_install_dir
 from app.core.snowluma_webui import SnowLumaAccountCandidate, detect_snowluma_webui_password_from_logs
 from app.core.storage import ConfigStore
@@ -56,25 +56,9 @@ class SettingsDialog(QDialog):
         root.setSpacing(12)
         root.setContentsMargins(20, 18, 20, 18)
 
-        title = QLabel("连接模式与协议配置")
+        title = QLabel("SnowLuma 协议与工作台配置")
         title.setObjectName("ZoneTitle")
         root.addWidget(title)
-
-        # Mode toggle buttons
-        mode_row = QHBoxLayout()
-        mode_row.setSpacing(10)
-        self.btn_mode_snowluma = QPushButton("连接真实 QQNT (SnowLuma)")
-        self.btn_mode_snowluma.setCheckable(True)
-        self.btn_mode_snowluma.setProperty("variant", "chip")
-        self.btn_mode_mock = QPushButton("本地演示模式 (Mock)")
-        self.btn_mode_mock.setCheckable(True)
-        self.btn_mode_mock.setProperty("variant", "chip")
-        mode_row.addWidget(self.btn_mode_snowluma, 1)
-        mode_row.addWidget(self.btn_mode_mock, 1)
-        root.addLayout(mode_row)
-
-        self.btn_mode_snowluma.clicked.connect(lambda: self._select_mode("snowluma"))
-        self.btn_mode_mock.clicked.connect(lambda: self._select_mode("mock"))
 
         form = QFormLayout()
         form.setSpacing(10)
@@ -152,21 +136,10 @@ class SettingsDialog(QDialog):
         actions.addWidget(self.btn_save)
         root.addLayout(actions)
 
-        self._select_mode(config.mode)
         if connection is not None:
             self._show_status(connection)
         else:
             self.status_label.hide()
-
-    def _select_mode(self, mode: str) -> None:
-        is_mock = mode == "mock"
-        self.btn_mode_mock.setChecked(is_mock)
-        self.btn_mode_snowluma.setChecked(not is_mock)
-        self.url_edit.setEnabled(not is_mock)
-        self.token_edit.setEnabled(not is_mock)
-        self.auto_start_chk.setEnabled(not is_mock)
-        self.auto_install_chk.setEnabled(not is_mock)
-        self.snowluma_dir_edit.setEnabled(not is_mock)
 
     def _browse_export_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "选择默认导出目录", self.export_dir_edit.text())
@@ -183,9 +156,8 @@ class SettingsDialog(QDialog):
             self.snowluma_dir_edit.setText(chosen)
 
     def _draft_config(self) -> AppConfig:
-        mode = "mock" if self.btn_mode_mock.isChecked() else "snowluma"
         return AppConfig(
-            mode=mode,
+            mode="snowluma",
             pull_source=self._config.pull_source,
             tencent_files_dir=self._config.tencent_files_dir,
             selected_qq_uin=self._config.selected_qq_uin,
@@ -195,10 +167,12 @@ class SettingsDialog(QDialog):
             auto_start_snowluma=self.auto_start_chk.isChecked(),
             auto_install_snowluma=self.auto_install_chk.isChecked(),
             snowluma_dir=self.snowluma_dir_edit.text().strip(),
+            snowluma_webui_password=self._config.snowluma_webui_password,
             default_fetch_count=self.count_spin.value(),
             default_export_dir=self.export_dir_edit.text().strip(),
             request_delay_ms=self.delay_spin.value(),
             timeout_ms=self.timeout_spin.value(),
+            workspace_card_size=self._config.workspace_card_size,
             theme=self._config.theme,
         )
 
@@ -222,11 +196,7 @@ class SettingsDialog(QDialog):
 
     def _run_test(self) -> None:
         draft = self._draft_config()
-        backend: CustomFaceBackend = (
-            MockFaceBackend(seed_samples=True)
-            if draft.mode == "mock"
-            else SnowLumaHttpBackend(lambda: draft)
-        )
+        backend = SnowLumaHttpBackend(lambda: draft)
         self.btn_test.setEnabled(False)
         self.btn_test.setText("检测中...")
         self._check_worker = ConnectionCheckWorker(backend, self)
@@ -240,11 +210,7 @@ class SettingsDialog(QDialog):
 
     def _save(self) -> None:
         draft = self._draft_config()
-        backend: CustomFaceBackend = (
-            MockFaceBackend(seed_samples=True)
-            if draft.mode == "mock"
-            else SnowLumaHttpBackend(lambda: draft)
-        )
+        backend = SnowLumaHttpBackend(lambda: draft)
         self.btn_save.setEnabled(False)
         self._check_worker = ConnectionCheckWorker(backend, self)
         self._check_worker.result_ready.connect(lambda st: self._finish_save(draft, st))
@@ -569,7 +535,6 @@ class TaskDockPanel(QFrame):
 class SnowLumaAccountSwitchDialog(QDialog):
     # status, snowluma_url, access_token, used_webui_password
     account_switched = Signal(object, str, str, str)
-    switch_to_mock_requested = Signal()
 
     def __init__(
         self,
@@ -688,10 +653,6 @@ class SnowLumaAccountSwitchDialog(QDialog):
         )
         btn_row.addWidget(self.btn_recheck)
         btn_row.addWidget(self.btn_open_webui)
-        if cfg.mode != "mock":
-            self.btn_mock = QPushButton("切换 Mock 演示")
-            self.btn_mock.clicked.connect(self._switch_to_mock)
-            btn_row.addWidget(self.btn_mock)
         btn_row.addStretch(1)
 
         btn_close = QPushButton("关闭")
@@ -708,8 +669,6 @@ class SnowLumaAccountSwitchDialog(QDialog):
     @staticmethod
     def _format_current_summary(cfg: AppConfig, conn: ConnectionStatus | None) -> str:
         if conn and conn.online:
-            if conn.mode == "mock":
-                return f"当前已登录账号：Mock 本地演示 ({conn.uin})"
             who = f"{conn.nickname} ({conn.uin})" if conn.nickname else conn.uin
             return f"当前已登录账号：{who} · 服务地址 {cfg.snowluma_url}"
         return f"当前未接入已登录 QQ（默认地址 {cfg.snowluma_url}）"
@@ -845,10 +804,6 @@ class SnowLumaAccountSwitchDialog(QDialog):
             self.accept()
         else:
             self.status_label.setStyleSheet("color: #F59E0B; font-size: 12px;")
-
-    def _switch_to_mock(self) -> None:
-        self.switch_to_mock_requested.emit()
-        self.accept()
 
     def closeEvent(self, event) -> None:
         for w in (self._discover_worker, self._switch_worker):

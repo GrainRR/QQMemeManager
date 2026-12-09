@@ -10,8 +10,18 @@ from PIL import Image
 from PySide6.QtWidgets import QApplication
 
 from app.core import local_qq_scanner as scanner
-from app.core.snowluma_client import _render_sample_png
 from app.ui.main_window import MainWindow
+from tests.fake_backend import FakeFaceBackend, render_sample_png
+
+
+def _make_stub_window(data_dir: Path, enable_network_lookup: bool = False) -> MainWindow:
+    return MainWindow(
+        data_dir=data_dir,
+        enable_network_lookup=enable_network_lookup,
+        enable_snowluma_autostart=False,
+        backend_override=FakeFaceBackend(seed_samples=True),
+        initial_pull_source="snowluma",
+    )
 
 
 def _pump_until(app: QApplication, predicate, timeout_sec: float = 5.0) -> None:
@@ -26,13 +36,15 @@ def _pump_until(app: QApplication, predicate, timeout_sec: float = 5.0) -> None:
 
 def test_desktop_ui_three_zones_and_workflows(tmp_path: Path):
     app = QApplication.instance() or QApplication([])
-    win = MainWindow(data_dir=tmp_path / "data", initial_mode="mock")
+    win = _make_stub_window(tmp_path / "data")
     win.show()
 
-    # 1. Wait for Mock connection & 8 stickers loaded
+    # 1. Wait for stub backend connection & 8 stickers loaded (and verify Mock demo option is removed)
     _pump_until(app, lambda: len(win._qq_faces) == 8)
     assert win.export_zone.count_badge.text() == "8"
-    assert "Mock 演示" in win.conn_label.text()
+    assert "2550419068" in win.conn_label.text()
+    sources = [win.export_zone.source_combo.itemData(i) for i in range(win.export_zone.source_combo.count())]
+    assert sources == ["local_qq", "snowluma"]
 
     # 2. Send all QQ faces to Workspace
     win._send_qq_to_workspace(win._qq_faces, replace=True)
@@ -52,7 +64,7 @@ def test_desktop_ui_three_zones_and_workflows(tmp_path: Path):
 
     # 5. Add local PNG file to UploadZone and click the upload button
     img_path = tmp_path / "local_test.png"
-    img_path.write_bytes(_render_sample_png((80, 180, 250), (15, 23, 42), 1))
+    img_path.write_bytes(render_sample_png((80, 180, 250), (15, 23, 42), 1))
     win._add_files_to_upload([str(img_path)])
     assert win.upload_zone.count_badge.text() == "1"
 
@@ -109,7 +121,7 @@ def test_local_qq_account_dropdown_pull_and_workspace_transfer(tmp_path: Path, m
     (acc1_db / "nt_msg.db").write_bytes(b"db1")
     acc1_pe = tc_root / "11111111" / "nt_qq" / "nt_data" / "Emoji" / "personal_emoji"
     acc1_pe.mkdir(parents=True)
-    (acc1_pe / "alpha.png").write_bytes(_render_sample_png((10, 120, 220), (250, 250, 250), 1))
+    (acc1_pe / "alpha.png").write_bytes(render_sample_png((10, 120, 220), (250, 250, 250), 1))
 
     # Logged-in account 22222222 with 2 personal_emoji + 1 marketface
     acc2_db = tc_root / "22222222" / "nt_qq" / "nt_db"
@@ -117,8 +129,8 @@ def test_local_qq_account_dropdown_pull_and_workspace_transfer(tmp_path: Path, m
     (acc2_db / "nt_msg.db").write_bytes(b"db2")
     acc2_pe = tc_root / "22222222" / "nt_qq" / "nt_data" / "Emoji" / "personal_emoji"
     acc2_pe.mkdir(parents=True)
-    (acc2_pe / "beta1.png").write_bytes(_render_sample_png((240, 90, 90), (20, 20, 20), 2))
-    (acc2_pe / "beta2.png").write_bytes(_render_sample_png((60, 200, 130), (20, 20, 20), 3))
+    (acc2_pe / "beta1.png").write_bytes(render_sample_png((240, 90, 90), (20, 20, 20), 2))
+    (acc2_pe / "beta2.png").write_bytes(render_sample_png((60, 200, 130), (20, 20, 20), 3))
     acc2_mf = tc_root / "22222222" / "nt_qq" / "nt_data" / "Emoji" / "marketface" / "setA"
     acc2_mf.mkdir(parents=True)
     (acc2_mf / "mf_sticker").write_bytes(_encrypted_sample_gif())
@@ -189,7 +201,7 @@ def test_local_qq_account_dropdown_pull_and_workspace_transfer(tmp_path: Path, m
 
 def test_pull_progress_bar_visibility_and_worker_signals(tmp_path: Path):
     app = QApplication.instance() or QApplication([])
-    win = MainWindow(data_dir=tmp_path / "data", initial_mode="mock", enable_network_lookup=False)
+    win = _make_stub_window(tmp_path / "data")
     win.show()
 
     _pump_until(
@@ -322,7 +334,7 @@ def test_ui_autostart_installs_and_launches_snowluma(tmp_path: Path, monkeypatch
 
 def test_default_maximized_and_splitter_proportions(tmp_path: Path):
     app = QApplication.instance() or QApplication([])
-    win = MainWindow(data_dir=tmp_path / "data", initial_mode="mock", enable_network_lookup=False)
+    win = _make_stub_window(tmp_path / "data")
     win.show()
     _pump_until(app, lambda: len(win._qq_faces) == 8)
 
@@ -356,7 +368,7 @@ def test_workspace_sort_by_name_and_time_toggle(tmp_path: Path):
     from app.core.models import StagedItem
 
     app = QApplication.instance() or QApplication([])
-    win = MainWindow(data_dir=tmp_path / "data", initial_mode="mock", enable_network_lookup=False)
+    win = _make_stub_window(tmp_path / "data")
     win.show()
     _pump_until(app, lambda: len(win._qq_faces) == 8)
 
@@ -437,8 +449,8 @@ def test_workspace_sort_by_name_and_time_toggle(tmp_path: Path):
     scan_dir.mkdir()
     f_old = scan_dir / "z_older.png"
     f_new = scan_dir / "a_newer.png"
-    f_old.write_bytes(_render_sample_png((10, 20, 30), (240, 240, 240), 1))
-    f_new.write_bytes(_render_sample_png((50, 120, 200), (240, 240, 240), 2))
+    f_old.write_bytes(render_sample_png((10, 20, 30), (240, 240, 240), 1))
+    f_new.write_bytes(render_sample_png((50, 120, 200), (240, 240, 240), 2))
     os.utime(f_old, (1700000100, 1700000100))
     os.utime(f_new, (1700000900, 1700000900))
     win.workspace_zone._clear_all()
@@ -460,16 +472,16 @@ def test_upload_zone_target_banner_and_account_switch(tmp_path: Path, monkeypatc
     monkeypatch.setattr(SnowLumaHttpBackend, "fetch_custom_face_details", lambda self, count=500: [])
 
     app = QApplication.instance() or QApplication([])
-    win = MainWindow(data_dir=tmp_path / "data", initial_mode="mock", enable_network_lookup=False)
+    win = _make_stub_window(tmp_path / "data")
     win.show()
     _pump_until(app, lambda: win._connection is not None and win._connection.online)
 
-    # Mock mode explicitly indicates upload goes to the logged-in account
+    # Connected account explicitly indicates upload goes to the logged-in account
     assert "已登录账号" in win.upload_zone.target_label.text()
     assert "按住Ctrl进行多选" in win.export_zone.sel_hint_label.text()
     assert "按住Ctrl进行多选" in win.workspace_zone.sub_label.text()
     assert "按住Ctrl进行多选" in win.upload_zone.sub_label.text()
-    assert "10001" in win.upload_zone.target_label.text()
+    assert "2550419068" in win.upload_zone.target_label.text()
     assert win.upload_zone.minimumSizeHint().width() <= 325
     assert win.export_zone.minimumSizeHint().width() <= 325
     assert win.btn_switch_account.text() == "换号"
@@ -560,7 +572,7 @@ def test_workspace_thumbnail_zoom_bounds_and_persistence(tmp_path: Path):
 
     app = QApplication.instance() or QApplication([])
     data_dir = tmp_path / "data"
-    win = MainWindow(data_dir=data_dir, initial_mode="mock", enable_network_lookup=False)
+    win = _make_stub_window(data_dir)
     win.show()
     _pump_until(app, lambda: len(win._qq_faces) == 8)
 
@@ -601,9 +613,71 @@ def test_workspace_thumbnail_zoom_bounds_and_persistence(tmp_path: Path):
     app.processEvents()
 
     # Re-opening MainWindow restores persisted card size
-    win2 = MainWindow(data_dir=data_dir, initial_mode="mock", enable_network_lookup=False)
+    win2 = _make_stub_window(data_dir)
     assert win2.workspace_zone.card_size() == 102
     assert win2.workspace_zone.btn_zoom_reset.text() == f"{round(102 * 100 / 122)}%"
     win2.close()
     win2.deleteLater()
+    app.processEvents()
+
+
+def test_about_page_navigation_links_and_update_flow(tmp_path: Path, monkeypatch):
+    from PySide6.QtWidgets import QFrame
+
+    from app.core import app_updater as upd
+
+    monkeypatch.setattr(
+        upd,
+        "check_latest_app_release",
+        lambda **kwargs: upd.AppUpdateInfo(
+            current_version=upd.APP_VERSION,
+            latest_version="0.9.9",
+            has_update=True,
+            release_name="QQMemeManager v0.9.9",
+            release_notes="更新内容：新增特性与修复",
+            html_url=upd.GITHUB_RELEASES_URL,
+            asset_name="MemeManager.exe",
+            asset_size=1024 * 1024,
+            download_urls=["http://127.0.0.1:9/MemeManager.exe"],
+        ),
+    )
+
+    fake_downloaded = tmp_path / "MemeManager.exe"
+    fake_downloaded.write_bytes(b"MZ" + b"\x00" * 2048)
+    monkeypatch.setattr(upd, "download_app_update", lambda info, dest, progress_cb=None, cancel_check=None: fake_downloaded)
+
+    app = QApplication.instance() or QApplication([])
+    win = _make_stub_window(tmp_path / "data")
+    win.show()
+    _pump_until(app, lambda: len(win._qq_faces) == 8)
+
+    # Top segmented header includes "关于本项目" right after "上传区"
+    seg_keys = list(win.view_buttons.keys())
+    assert seg_keys == ["split", "export", "workspace", "upload", "about"]
+    assert win.view_buttons["about"].text() == "关于本项目"
+
+    # Clicking "关于本项目" switches stacked widget & triggers initial update check
+    win.view_buttons["about"].click()
+    _pump_until(
+        app,
+        lambda: win.main_stack.currentWidget() is win.about_page and "0.9.9" in win.about_page.update_state_badge.text(),
+    )
+
+    # Verify update card sits at the top of the About page and shows GrainRR links
+    upd_card = win.about_page.findChild(QFrame, "UpdateHeroCard")
+    assert upd_card is not None
+    assert upd_card.y() <= 40
+    assert win.about_page.btn_download_update.isEnabled() is True
+    assert "发现新版本 v0.9.9" in win.about_page.update_state_badge.text()
+
+    all_text = " ".join(lbl.text() for lbl in win.about_page.findChildren(type(win.conn_label)))
+    assert "https://github.com/GrainRR" in all_text
+    assert "https://github.com/GrainRR/QQMemeManager" in all_text
+
+    # Switching back to "三区工作台" restores main splitter cleanly
+    win.view_buttons["split"].click()
+    assert win.main_stack.currentWidget() is win.splitter
+
+    win.close()
+    win.deleteLater()
     app.processEvents()
