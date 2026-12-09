@@ -1,0 +1,9 @@
+[project]
+name = "mememanager"
+version = "0.2.0"
+description = "Native Windows PySide6 desktop tool for batch managing, sorting, exporting, and importing QQNT favorite custom faces via SnowLuma."
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
