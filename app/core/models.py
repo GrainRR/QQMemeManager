@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 BackendMode = Literal["snowluma", "mock"]
+PullSource = Literal["local_qq", "snowluma", "mock"]
 ItemSource = Literal["qq", "local"]
 UploadStatus = Literal["pending", "uploading", "success", "skipped", "failed"]
 
@@ -11,6 +12,10 @@ UploadStatus = Literal["pending", "uploading", "success", "skipped", "failed"]
 @dataclass
 class AppConfig:
     mode: BackendMode = "snowluma"
+    pull_source: PullSource = "local_qq"
+    tencent_files_dir: str = ""
+    selected_qq_uin: str = ""
+    selected_qq_category: str = "personal_emoji"
     snowluma_url: str = "http://127.0.0.1:3000"
     access_token: str = ""
     default_fetch_count: int = 500
@@ -18,6 +23,17 @@ class AppConfig:
     request_delay_ms: int = 180
     timeout_ms: int = 15000
     theme: Literal["dark", "light"] = "dark"
+
+
+@dataclass
+class LocalQQAccount:
+    uin: str
+    nickname: str = ""
+    is_logged_in: bool = False
+    pid: int | None = None
+    data_root: str = ""
+    categories: list[str] = field(default_factory=list)
+    last_active_ts: float = 0.0
 
 
 @dataclass
@@ -37,6 +53,9 @@ class QQFaceItem:
     url: str
     order_index: int = 0
     is_duplicate: bool = False
+    source_kind: PullSource = "snowluma"
+    local_path: str = ""
+    category: str = ""
 
 
 @dataclass

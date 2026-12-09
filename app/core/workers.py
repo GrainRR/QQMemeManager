@@ -9,7 +9,14 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QRunnable, QThread, Signal
 
 from .image_utils import detect_image_format
-from .models import ConnectionStatus, QQFaceItem, UploadQueueItem
+from .local_qq_scanner import (
+    NicknameCache,
+    detect_qq_accounts,
+    get_userdata_save_path,
+    read_local_qq_emoji_bytes,
+    scan_local_qq_category,
+)
+from .models import ConnectionStatus, LocalQQAccount, QQFaceItem, UploadQueueItem
 from .reorder_planner import compute_move_to_front_plan
 from .snowluma_client import CustomFaceBackend, RawCustomFace
 from .storage import ConfigStore, MediaCache, WorkspaceStore, build_export_filename, write_zip_archive
@@ -95,9 +102,69 @@ class FetchQQFacesWorker(QThread):
                     url=r.url,
                     order_index=idx,
                     is_duplicate=bool(r.md5 and md5_counts.get(r.md5, 0) > 1),
+                    source_kind="snowluma" if r.url.startswith("http") else "mock",
                 )
                 for idx, r in enumerate(raw_list)
             ]
+            self.faces_loaded.emit(items)
+        except Exception as exc:
+            self.fetch_failed.emit(str(exc))
+
+
+class ScanLocalAccountsWorker(QThread):
+    accounts_ready = Signal(str, list)  # userdata_root, list[LocalQQAccount]
+
+    def __init__(self, custom_root: str, nickname_cache: NicknameCache, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._custom_root = custom_root
+        self._nickname_cache = nickname_cache
+
+    def run(self) -> None:
+        root = get_userdata_save_path(self._custom_root) or ""
+        accounts: list[LocalQQAccount] = []
+        if root:
+            accounts = detect_qq_accounts(root)
+            for acc in accounts:
+                acc.nickname = self._nickname_cache.get(acc.uin)
+        self.accounts_ready.emit(root, accounts)
+
+
+class NicknameLookupWorker(QThread):
+    nickname_ready = Signal(str, str)  # uin, nickname
+
+    def __init__(self, uins: list[str], nickname_cache: NicknameCache, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._uins = uins
+        self._nickname_cache = nickname_cache
+
+    def run(self) -> None:
+        for uin in self._uins:
+            if self.isInterruptionRequested():
+                break
+            nick = self._nickname_cache.fetch_remote_nickname(uin, timeout_sec=2.5)
+            if nick:
+                self.nickname_ready.emit(uin, nick)
+
+
+class FetchLocalQQFacesWorker(QThread):
+    faces_loaded = Signal(list)  # list[QQFaceItem]
+    fetch_failed = Signal(str)
+
+    def __init__(
+        self,
+        userdata_root: str,
+        uin: str,
+        category: str,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._root = userdata_root
+        self._uin = uin
+        self._category = category
+
+    def run(self) -> None:
+        try:
+            items = scan_local_qq_category(self._root, self._uin, self._category)
             self.faces_loaded.emit(items)
         except Exception as exc:
             self.fetch_failed.emit(str(exc))
@@ -114,19 +181,29 @@ class ImageFetchRunnable(QRunnable):
         backend: CustomFaceBackend,
         cache: MediaCache,
         signals: ImageFetchSignals,
+        local_path: str = "",
+        category: str = "",
     ) -> None:
         super().__init__()
         self._face = face
         self._backend = backend
         self._cache = cache
         self._signals = signals
+        self._local_path = local_path
+        self._category = category
 
     def run(self) -> None:
         try:
-            data = self._cache.get_or_fetch(
-                self._face.emoji_id,
-                lambda: self._backend.fetch_image_bytes(self._face),
-            )
+            if self._local_path:
+                data = self._cache.get_or_fetch(
+                    self._face.emoji_id,
+                    lambda: read_local_qq_emoji_bytes(self._local_path, self._category, convert_apng=False),
+                )
+            else:
+                data = self._cache.get_or_fetch(
+                    self._face.emoji_id,
+                    lambda: self._backend.fetch_image_bytes(self._face),
+                )
             self._signals.image_ready.emit(self._face.emoji_id, data)
         except Exception:
             pass
@@ -417,12 +494,15 @@ class ExportDirWorker(PausableWorker):
             label = face.desc or face.md5[:8]
             self.progress.emit(idx, total, f"导出: {label}")
             try:
-                data = self._media_cache.get_or_fetch(
-                    face.emoji_id,
-                    lambda f=face: self._backend.fetch_image_bytes(
-                        RawCustomFace(emoji_id=f.emoji_id, md5=f.md5, desc=f.desc, url=f.url)
-                    ),
-                )
+                if face.local_path:
+                    data = read_local_qq_emoji_bytes(face.local_path, face.category, convert_apng=True)
+                else:
+                    data = self._media_cache.get_or_fetch(
+                        face.emoji_id,
+                        lambda f=face: self._backend.fetch_image_bytes(
+                            RawCustomFace(emoji_id=f.emoji_id, md5=f.md5, desc=f.desc, url=f.url)
+                        ),
+                    )
                 ext = detect_image_format(data).ext
                 if ext == "bin":
                     ext = "png"
@@ -494,12 +574,15 @@ class ExportZipWorker(PausableWorker):
             label = face.desc or face.md5[:8]
             self.progress.emit(idx, total, f"下载打包: {label}")
             try:
-                data = self._media_cache.get_or_fetch(
-                    face.emoji_id,
-                    lambda f=face: self._backend.fetch_image_bytes(
-                        RawCustomFace(emoji_id=f.emoji_id, md5=f.md5, desc=f.desc, url=f.url)
-                    ),
-                )
+                if face.local_path:
+                    data = read_local_qq_emoji_bytes(face.local_path, face.category, convert_apng=True)
+                else:
+                    data = self._media_cache.get_or_fetch(
+                        face.emoji_id,
+                        lambda f=face: self._backend.fetch_image_bytes(
+                            RawCustomFace(emoji_id=f.emoji_id, md5=f.md5, desc=f.desc, url=f.url)
+                        ),
+                    )
                 records.append((face.order_index, face.emoji_id, face.md5, face.desc, data))
             except Exception as exc:
                 failed += 1

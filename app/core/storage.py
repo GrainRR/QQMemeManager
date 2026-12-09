@@ -86,6 +86,7 @@ class ConfigStore:
 
     def _normalize(self, cfg: AppConfig) -> AppConfig:
         mode = "mock" if cfg.mode == "mock" else "snowluma"
+        pull_source = cfg.pull_source if cfg.pull_source in ("local_qq", "snowluma", "mock") else "local_qq"
         url = str(cfg.snowluma_url or "http://127.0.0.1:3000").strip().rstrip("/")
         fetch_count = max(1, min(2000, int(cfg.default_fetch_count or 500)))
         delay_ms = max(0, min(5000, int(cfg.request_delay_ms if cfg.request_delay_ms is not None else 180)))
@@ -94,6 +95,10 @@ class ConfigStore:
         theme = "light" if cfg.theme == "light" else "dark"
         return AppConfig(
             mode=mode,
+            pull_source=pull_source,
+            tencent_files_dir=str(cfg.tencent_files_dir or "").strip(),
+            selected_qq_uin=str(cfg.selected_qq_uin or "").strip(),
+            selected_qq_category=str(cfg.selected_qq_category or "personal_emoji").strip(),
             snowluma_url=url,
             access_token=str(cfg.access_token or ""),
             default_fetch_count=fetch_count,
