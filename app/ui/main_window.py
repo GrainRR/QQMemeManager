@@ -5,8 +5,8 @@ import time
 import uuid
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QIODevice, Qt, QThreadPool, QTimer
-from PySide6.QtGui import QAction, QImage, QKeySequence, QShortcut
+from PySide6.QtCore import QBuffer, QIODevice, Qt, QThreadPool, QTimer, QUrl
+from PySide6.QtGui import QAction, QDesktopServices, QImage, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QSplitter,
     QVBoxLayout,
@@ -33,6 +34,7 @@ from app.core.models import (
 )
 from app.core.reorder_planner import compute_move_to_front_plan
 from app.core.snowluma_client import CustomFaceBackend, MockFaceBackend, RawCustomFace, SnowLumaHttpBackend
+from app.core.snowluma_runtime import SnowLumaProcessManager
 from app.core.storage import (
     ConfigStore,
     MediaCache,
@@ -44,6 +46,7 @@ from app.core.workers import (
     BatchDeleteWorker,
     BatchUploadWorker,
     ConnectionCheckWorker,
+    EnsureSnowLumaWorker,
     ExportDirWorker,
     ExportZipWorker,
     FetchLocalQQFacesWorker,
@@ -68,6 +71,7 @@ class MainWindow(QMainWindow):
         data_dir: Path | None = None,
         initial_mode: str | None = None,
         enable_network_lookup: bool = True,
+        enable_snowluma_autostart: bool = True,
     ) -> None:
         super().__init__()
         self.data_dir = Path(data_dir) if data_dir else resolve_default_data_dir()
@@ -82,11 +86,15 @@ class MainWindow(QMainWindow):
         self.workspace_store = WorkspaceStore(self.data_dir)
         self.media_cache = MediaCache(self.data_dir)
         self.nickname_cache = NicknameCache(self.data_dir)
+        self.snowluma_manager = SnowLumaProcessManager()
         self._enable_network_lookup = enable_network_lookup
+        self._enable_snowluma_autostart = enable_snowluma_autostart
 
         self._snowluma_backend = SnowLumaHttpBackend(self.config_store.get)
         self._mock_backend = MockFaceBackend(seed_samples=True)
         self._connection: ConnectionStatus | None = None
+        self._snowluma_webui_port = 5099
+        self._ensure_worker: EnsureSnowLumaWorker | None = None
         self._userdata_root: str = ""
         self._local_accounts: list[LocalQQAccount] = []
         self._qq_faces: list[QQFaceItem] = []
@@ -203,23 +211,37 @@ class MainWindow(QMainWindow):
         body_layout.setContentsMargins(12, 10, 12, 10)
         body_layout.setSpacing(10)
 
-        # Offline Helper Banner
+        # Offline / SnowLuma Auto-Start & Install Helper Banner
         self.offline_banner = QFrame()
         self.offline_banner.setObjectName("OfflineBanner")
-        ob_layout = QHBoxLayout(self.offline_banner)
-        ob_layout.setContentsMargins(12, 8, 12, 8)
+        ob_wrap = QVBoxLayout(self.offline_banner)
+        ob_wrap.setContentsMargins(12, 8, 12, 8)
+        ob_wrap.setSpacing(6)
+        ob_layout = QHBoxLayout()
+        ob_layout.setSpacing(8)
         self.offline_label = QLabel(
-            "未检测到本地 SnowLuma 服务。请启动 SnowLuma 并登录 QQNT，或切换至 Mock 演示模式先行体验。"
+            "未检测到本地 SnowLuma 服务。正在自动准备 SnowLuma，或可切换至 Mock 演示模式先行体验。"
         )
         self.offline_label.setObjectName("OfflineBannerLabel")
+        self.offline_label.setWordWrap(True)
+        self.btn_open_webui = QPushButton("打开 SnowLuma 控制台")
+        self.btn_open_webui.clicked.connect(self._open_snowluma_webui)
+        self.btn_open_webui.hide()
         btn_cfg = QPushButton("配置连接")
         btn_cfg.clicked.connect(self._open_settings)
         btn_mock = QPushButton("切换 Mock 演示模式")
         btn_mock.setProperty("variant", "primary")
         btn_mock.clicked.connect(self._switch_to_mock)
         ob_layout.addWidget(self.offline_label, 1)
+        ob_layout.addWidget(self.btn_open_webui)
         ob_layout.addWidget(btn_cfg)
         ob_layout.addWidget(btn_mock)
+        self.snowluma_progress_bar = QProgressBar()
+        self.snowluma_progress_bar.setTextVisible(False)
+        self.snowluma_progress_bar.setFixedHeight(8)
+        self.snowluma_progress_bar.hide()
+        ob_wrap.addLayout(ob_layout)
+        ob_wrap.addWidget(self.snowluma_progress_bar)
         self.offline_banner.hide()
         body_layout.addWidget(self.offline_banner)
 
@@ -416,17 +438,87 @@ class MainWindow(QMainWindow):
         self._check_connection(auto_fetch=(self.config_store.get().pull_source != "local_qq"))
 
     def _check_connection(self, auto_fetch: bool = True) -> None:
+        cfg = self.config_store.get()
+        if cfg.mode != "mock" and cfg.auto_start_snowluma and self._enable_snowluma_autostart:
+            if self._ensure_worker is not None and self._ensure_worker.isRunning():
+                return
+            self.conn_dot.setStyleSheet("color: #F59E0B; font-size: 13px;")
+            self.conn_label.setText("准备 SnowLuma...")
+            self.btn_open_webui.hide()
+            self.offline_label.setText("正在检测本地 SnowLuma 服务，未运行将自动安装并后台启动...")
+            self.snowluma_progress_bar.setRange(0, 0)
+            self.snowluma_progress_bar.show()
+            self.offline_banner.show()
+
+            worker = EnsureSnowLumaWorker(
+                self.config_store,
+                self._snowluma_backend,
+                self.snowluma_manager,
+                self.data_dir,
+                parent=self,
+            )
+            self._ensure_worker = worker
+            self._aux_workers.append(worker)
+            worker.progress.connect(self._on_snowluma_progress)
+            worker.result_ready.connect(
+                lambda st, webui_up, webui_port, inst_fail: self._on_snowluma_ready(
+                    st, webui_up, webui_port, inst_fail, worker, auto_fetch=auto_fetch
+                )
+            )
+            worker.start()
+            return
+
         self.conn_label.setText("检测中...")
         worker = ConnectionCheckWorker(self._backend(), self)
         self._aux_workers.append(worker)
         worker.result_ready.connect(lambda st: self._on_connection_checked(st, worker, auto_fetch=auto_fetch))
         worker.start()
 
+    def _on_snowluma_progress(self, current: int, total: int, message: str) -> None:
+        if self._closing:
+            return
+        if message:
+            self.offline_label.setText(message)
+        self.snowluma_progress_bar.show()
+        if total <= 0:
+            self.snowluma_progress_bar.setRange(0, 0)
+        else:
+            self.snowluma_progress_bar.setRange(0, total)
+            self.snowluma_progress_bar.setValue(max(0, min(current, total)))
+        self.offline_banner.show()
+
+    def _on_snowluma_ready(
+        self,
+        status: ConnectionStatus,
+        webui_alive: bool,
+        webui_port: int,
+        install_failed: bool,
+        worker: object,
+        auto_fetch: bool = True,
+    ) -> None:
+        if self._ensure_worker is worker:
+            self._ensure_worker = None
+        self._snowluma_webui_port = webui_port or 5099
+        self.snowluma_progress_bar.hide()
+        self.snowluma_progress_bar.setRange(0, 100)
+        self._on_connection_checked(
+            status,
+            worker,
+            auto_fetch=auto_fetch,
+            webui_alive=webui_alive,
+            install_failed=install_failed,
+        )
+
+    def _open_snowluma_webui(self) -> None:
+        QDesktopServices.openUrl(QUrl(f"http://127.0.0.1:{self._snowluma_webui_port}"))
+
     def _on_connection_checked(
         self,
         status: ConnectionStatus,
         worker: object,
         auto_fetch: bool = True,
+        webui_alive: bool = False,
+        install_failed: bool = False,
     ) -> None:
         if worker in self._aux_workers:
             self._aux_workers.remove(worker)
@@ -435,6 +527,8 @@ class MainWindow(QMainWindow):
         self._connection = status
         self.export_zone.set_snowluma_account(status)
         if status.online:
+            self.btn_open_webui.hide()
+            self.snowluma_progress_bar.hide()
             if status.mode == "mock":
                 self.conn_dot.setStyleSheet("color: #F59E0B; font-size: 13px;")
                 self.conn_label.setText(f"Mock 演示 ({status.uin})")
@@ -448,18 +542,34 @@ class MainWindow(QMainWindow):
             if auto_fetch:
                 self._fetch_qq_faces()
         else:
-            self.conn_dot.setStyleSheet("color: #F43F5E; font-size: 13px;")
-            self.conn_label.setText("未连接 SnowLuma")
             cfg = self.config_store.get()
-            if cfg.pull_source == "snowluma":
-                self.offline_label.setText(
-                    f"未能连接到 SnowLuma ({cfg.snowluma_url})：{status.message}。请先运行 SnowLuma 或切换至本地 QQNT / Mock 模式。"
-                )
-                self.offline_banner.show()
+            if webui_alive:
+                self.conn_dot.setStyleSheet("color: #F59E0B; font-size: 13px;")
+                self.conn_label.setText("SnowLuma 已启动 · 待连 QQ")
+                self.btn_open_webui.show()
+                if cfg.pull_source == "snowluma":
+                    self.offline_label.setText(
+                        f"{status.message}。请先登录桌面 QQ，或打开 SnowLuma 控制台确认 QQ 进程已接入，然后点击顶部「重连」。"
+                    )
+                    self.offline_banner.show()
+                else:
+                    self.offline_banner.hide()
             else:
-                self.offline_banner.hide()
+                self.conn_dot.setStyleSheet("color: #F43F5E; font-size: 13px;")
+                self.conn_label.setText("未连接 SnowLuma")
+                self.btn_open_webui.hide()
+                if cfg.pull_source == "snowluma" or install_failed:
+                    self.offline_label.setText(
+                        f"未能连接到 SnowLuma ({cfg.snowluma_url})：{status.message}。"
+                    )
+                    self.offline_banner.show()
+                else:
+                    self.offline_banner.hide()
 
     def _switch_to_mock(self) -> None:
+        if self._ensure_worker is not None and self._ensure_worker.isRunning():
+            self._ensure_worker.requestInterruption()
+        self.snowluma_progress_bar.hide()
         self.config_store.update(mode="mock", pull_source="mock")
         self.export_zone.set_pull_source("mock")
         self._check_connection(auto_fetch=True)
@@ -473,11 +583,14 @@ class MainWindow(QMainWindow):
     def _on_settings_saved(self, new_cfg: AppConfig, status: ConnectionStatus) -> None:
         cur_pull = self.config_store.get().pull_source
         next_pull = "mock" if new_cfg.mode == "mock" and cur_pull == "snowluma" else cur_pull
-        self.config_store.update(
+        updated = self.config_store.update(
             mode=new_cfg.mode,
             pull_source=next_pull,
             snowluma_url=new_cfg.snowluma_url,
             access_token=new_cfg.access_token,
+            auto_start_snowluma=new_cfg.auto_start_snowluma,
+            auto_install_snowluma=new_cfg.auto_install_snowluma,
+            snowluma_dir=new_cfg.snowluma_dir,
             default_fetch_count=new_cfg.default_fetch_count,
             default_export_dir=new_cfg.default_export_dir,
             request_delay_ms=new_cfg.request_delay_ms,
@@ -486,6 +599,13 @@ class MainWindow(QMainWindow):
         if next_pull != cur_pull:
             self.export_zone.set_pull_source(next_pull)
         self._on_connection_checked(status, None, auto_fetch=(next_pull != "local_qq"))
+        if (
+            updated.mode == "snowluma"
+            and not status.online
+            and updated.auto_start_snowluma
+            and self._enable_snowluma_autostart
+        ):
+            self._check_connection(auto_fetch=(next_pull != "local_qq"))
         self._show_toast("配置已保存")
 
     def _scan_local_qq_accounts(self, auto_fetch: bool = False) -> None:
@@ -1189,4 +1309,5 @@ class MainWindow(QMainWindow):
                     worker.setParent(None)
         self._aux_workers.clear()
         self._image_pool.waitForDone(3000)
+        self.snowluma_manager.stop()
         super().closeEvent(event)

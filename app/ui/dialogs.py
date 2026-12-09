@@ -28,6 +28,7 @@ from app.core.image_utils import detect_image_format, format_bytes
 from app.core.local_qq_scanner import is_apng_bytes
 from app.core.models import AppConfig, ConnectionStatus
 from app.core.snowluma_client import CustomFaceBackend, MockFaceBackend, SnowLumaHttpBackend
+from app.core.snowluma_runtime import resolve_default_snowluma_install_dir
 from app.core.workers import ConnectionCheckWorker, PausableWorker
 from app.ui.theme import get_palette
 
@@ -78,6 +79,22 @@ class SettingsDialog(QDialog):
         self.token_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.token_edit.setPlaceholderText("Bearer Token（未配置可留空）")
         form.addRow("Access Token：", self.token_edit)
+
+        self.auto_start_chk = QCheckBox("启动时自动检测并后台启动 SnowLuma")
+        self.auto_start_chk.setChecked(config.auto_start_snowluma)
+        self.auto_install_chk = QCheckBox("本地缺少 SnowLuma 时自动下载安装到 EXE 运行目录")
+        self.auto_install_chk.setChecked(config.auto_install_snowluma)
+        form.addRow("自动启动：", self.auto_start_chk)
+        form.addRow("自动安装：", self.auto_install_chk)
+
+        sl_dir_row = QHBoxLayout()
+        self.snowluma_dir_edit = QLineEdit(config.snowluma_dir)
+        self.snowluma_dir_edit.setPlaceholderText(f"留空自动探测/安装至: {resolve_default_snowluma_install_dir()}")
+        btn_sl_browse = QPushButton("浏览...")
+        btn_sl_browse.clicked.connect(self._browse_snowluma_dir)
+        sl_dir_row.addWidget(self.snowluma_dir_edit, 1)
+        sl_dir_row.addWidget(btn_sl_browse)
+        form.addRow("SnowLuma 目录：", sl_dir_row)
 
         self.count_spin = QSpinBox()
         self.count_spin.setRange(1, 2000)
@@ -139,18 +156,37 @@ class SettingsDialog(QDialog):
         self.btn_mode_snowluma.setChecked(not is_mock)
         self.url_edit.setEnabled(not is_mock)
         self.token_edit.setEnabled(not is_mock)
+        self.auto_start_chk.setEnabled(not is_mock)
+        self.auto_install_chk.setEnabled(not is_mock)
+        self.snowluma_dir_edit.setEnabled(not is_mock)
 
     def _browse_export_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "选择默认导出目录", self.export_dir_edit.text())
         if chosen:
             self.export_dir_edit.setText(chosen)
 
+    def _browse_snowluma_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "选择 SnowLuma 安装目录（包含 index.mjs）",
+            self.snowluma_dir_edit.text() or str(resolve_default_snowluma_install_dir()),
+        )
+        if chosen:
+            self.snowluma_dir_edit.setText(chosen)
+
     def _draft_config(self) -> AppConfig:
         mode = "mock" if self.btn_mode_mock.isChecked() else "snowluma"
         return AppConfig(
             mode=mode,
+            pull_source=self._config.pull_source,
+            tencent_files_dir=self._config.tencent_files_dir,
+            selected_qq_uin=self._config.selected_qq_uin,
+            selected_qq_category=self._config.selected_qq_category,
             snowluma_url=self.url_edit.text().strip().rstrip("/") or "http://127.0.0.1:3000",
             access_token=self.token_edit.text(),
+            auto_start_snowluma=self.auto_start_chk.isChecked(),
+            auto_install_snowluma=self.auto_install_chk.isChecked(),
+            snowluma_dir=self.snowluma_dir_edit.text().strip(),
             default_fetch_count=self.count_spin.value(),
             default_export_dir=self.export_dir_edit.text().strip(),
             request_delay_ms=self.delay_spin.value(),

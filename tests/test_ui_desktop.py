@@ -145,7 +145,7 @@ def test_local_qq_account_dropdown_pull_and_workspace_transfer(tmp_path: Path, m
     )
 
     app = QApplication.instance() or QApplication([])
-    win = MainWindow(data_dir=data_dir, enable_network_lookup=False)
+    win = MainWindow(data_dir=data_dir, enable_network_lookup=False, enable_snowluma_autostart=False)
     win.show()
 
     # Logged-in QQ account 22222222 should be auto-selected and its 2 personal stickers loaded
@@ -232,3 +232,89 @@ def test_pull_progress_bar_visibility_and_worker_signals(tmp_path: Path):
     win.close()
     win.deleteLater()
     app.processEvents()
+
+
+def test_ui_autostart_installs_and_launches_snowluma(tmp_path: Path, monkeypatch):
+    from app.core import workers as wk
+    from app.core.models import ConnectionStatus
+
+    install_target = tmp_path / "exe_runtime" / "SnowLuma"
+    installed_called: list[Path] = []
+    started_dirs: list[Path] = []
+    stopped = []
+
+    def _fake_detect(_configured: str = "", runtime_base_dir=None):
+        if (install_target / "index.mjs").is_file():
+            return install_target
+        return None
+
+    def _fake_install(target_dir, progress_cb=None, cancel_check=None, release_info=None):
+        p = Path(target_dir)
+        p.mkdir(parents=True, exist_ok=True)
+        (p / "index.mjs").write_text("// fake", encoding="utf-8")
+        (p / "node.exe").write_bytes(b"fake")
+        if progress_cb:
+            progress_cb(50, 100, "正在下载模拟安装包...")
+            progress_cb(100, 100, "正在解压安装 SnowLuma...")
+        installed_called.append(p)
+        return p
+
+    monkeypatch.setattr(wk, "resolve_default_snowluma_install_dir", lambda: install_target)
+    monkeypatch.setattr(wk, "detect_snowluma_dir", _fake_detect)
+    monkeypatch.setattr(wk, "install_snowluma_into_dir", _fake_install)
+    monkeypatch.setattr(wk, "probe_webui_alive", lambda _port=5099, timeout_sec=1.5: len(started_dirs) > 0)
+
+    # First check offline (before start), second check online (after start)
+    from app.core.snowluma_client import SnowLumaHttpBackend
+
+    def _fake_check(self):
+        if started_dirs:
+            return ConnectionStatus(mode="snowluma", online=True, uin="2550419068", nickname="LumaUser")
+        return ConnectionStatus(mode="snowluma", online=False, message="offline")
+
+    monkeypatch.setattr(SnowLumaHttpBackend, "check_connection", _fake_check)
+    monkeypatch.setattr(SnowLumaHttpBackend, "fetch_custom_face_details", lambda self, count=500: [])
+
+    from app.core.snowluma_runtime import SnowLumaProcessManager
+
+    def _fake_start(self, sl_dir, http_port=3000, log_file=None, extra_env=None):
+        started_dirs.append(Path(sl_dir))
+        self._owned_by_us = True
+        return None  # type: ignore[return-value]
+
+    monkeypatch.setattr(SnowLumaProcessManager, "start", _fake_start)
+    monkeypatch.setattr(SnowLumaProcessManager, "is_running", lambda self: len(started_dirs) > 0)
+    monkeypatch.setattr(SnowLumaProcessManager, "exit_code", lambda self: None)
+    monkeypatch.setattr(SnowLumaProcessManager, "stop", lambda self, timeout_sec=3.0: stopped.append(True))
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "mode": "snowluma",
+                "pull_source": "snowluma",
+                "auto_start_snowluma": True,
+                "auto_install_snowluma": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(data_dir=data_dir, enable_network_lookup=False, enable_snowluma_autostart=True)
+    win.show()
+
+    _pump_until(app, lambda: win._connection is not None and win._connection.online and win._ensure_worker is None)
+
+    assert installed_called == [install_target]
+    assert started_dirs == [install_target]
+    assert win.config_store.get().snowluma_dir == str(install_target)
+    assert win.config_store.get().access_token != ""
+    assert (install_target / "config" / "onebot.json").is_file()
+    assert not win.offline_banner.isVisible()
+
+    win.close()
+    win.deleteLater()
+    app.processEvents()
+    assert stopped == [True]
