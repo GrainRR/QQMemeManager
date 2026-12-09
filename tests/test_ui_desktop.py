@@ -466,8 +466,12 @@ def test_upload_zone_target_banner_and_account_switch(tmp_path: Path, monkeypatc
 
     # Mock mode explicitly indicates upload goes to the logged-in account
     assert "已登录账号" in win.upload_zone.target_label.text()
+    assert "按住Ctrl进行多选" in win.export_zone.sel_hint_label.text()
+    assert "按住Ctrl进行多选" in win.workspace_zone.sub_label.text()
+    assert "按住Ctrl进行多选" in win.upload_zone.sub_label.text()
     assert "10001" in win.upload_zone.target_label.text()
     assert win.upload_zone.minimumSizeHint().width() <= 325
+    assert win.export_zone.minimumSizeHint().width() <= 325
     assert win.btn_switch_account.text() == "换号"
 
     # Switching SnowLuma account updates top-right badge, Upload Zone notice, and config_store

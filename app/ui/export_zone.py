@@ -185,6 +185,11 @@ class ExportZoneWidget(QFrame):
         sel_row.addWidget(btn_clr)
         sel_row.addStretch(1)
         sub_layout.addLayout(sel_row)
+
+        self.sel_hint_label = QLabel("提示：按住Ctrl进行多选（支持框选或按住Shift连选）")
+        self.sel_hint_label.setObjectName("MutedLabel")
+        self.sel_hint_label.setWordWrap(True)
+        sub_layout.addWidget(self.sel_hint_label)
         root.addWidget(subbar)
 
         # Pull Progress Bar (visible only while scanning / fetching / hydrating thumbnails)

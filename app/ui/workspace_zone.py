@@ -63,7 +63,7 @@ class WorkspaceZoneWidget(QFrame):
         top_title.addStretch(1)
         top_title.addWidget(btn_add)
         top_title.addWidget(self.btn_expand)
-        self.sub_label = QLabel("拖拽卡片排顺序 · QQ 0 / 本地 0")
+        self.sub_label = QLabel("拖拽卡片排顺序 · 按住Ctrl进行多选 · QQ 0 / 本地 0")
         self.sub_label.setObjectName("MutedLabel")
         header.addLayout(top_title)
         header.addWidget(self.sub_label)
@@ -184,7 +184,7 @@ class WorkspaceZoneWidget(QFrame):
         self.count_badge.setText(str(len(self._items)))
         qq_count = sum(1 for x in self._items if x.source == "qq")
         local_count = len(self._items) - qq_count
-        self.sub_label.setText(f"拖拽卡片排顺序 · QQ {qq_count} / 本地 {local_count}")
+        self.sub_label.setText(f"拖拽卡片排顺序 · 按住Ctrl进行多选 · QQ {qq_count} / 本地 {local_count}")
 
         entries = []
         for idx, item in enumerate(self._items):
