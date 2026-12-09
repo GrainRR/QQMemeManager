@@ -162,24 +162,24 @@ export function UploadZone({
     >
       {/* Header */}
       <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 px-4 py-3 dark:border-slate-800">
-        <div>
+        <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <span className="inline-flex h-5 items-center rounded-md bg-violet-500/15 px-1.5 text-[10px] font-bold uppercase tracking-wider text-violet-700 dark:text-violet-400">
+            <span className="inline-flex h-5 shrink-0 items-center rounded-md bg-violet-500/15 px-1.5 text-[10px] font-bold uppercase tracking-wider text-violet-700 dark:text-violet-400">
               Upload
             </span>
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            <h2 className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
               上传区 · 批量导入 QQ
             </h2>
-            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 tabular-nums dark:bg-slate-800 dark:text-slate-300">
+            <span className="shrink-0 rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 tabular-nums dark:bg-slate-800 dark:text-slate-300">
               {items.length}
             </span>
           </div>
-          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-            拖入图片、扫描目录或接收工作区序列，一键批量导入并写入备注
+          <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+            拖入图片、扫描目录或接收工作区序列，批量导入并写备注
           </p>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
           <input
             ref={fileInputRef}
             type="file"
@@ -195,7 +195,7 @@ export function UploadZone({
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
           >
             <ImagePlus className="h-3.5 w-3.5 text-violet-500" />
             <span>选择图片</span>

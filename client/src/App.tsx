@@ -187,6 +187,20 @@ export default function App() {
     return () => clearInterval(timer);
   }, [activeJobs, config.defaultFetchCount, refreshQQFaces, refreshWorkspace]);
 
+  // Global Escape key handler for modals & drawers
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (previewTarget) setPreviewTarget(null);
+      else if (confirmState.open) setConfirmState((s) => ({ ...s, open: false }));
+      else if (dirModal.open) setDirModal((d) => ({ ...d, open: false }));
+      else if (settingsOpen) setSettingsOpen(false);
+      else if (jobsOpen) setJobsOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewTarget, confirmState.open, dirModal.open, settingsOpen, jobsOpen]);
+
   // Global clipboard paste handler for images
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
