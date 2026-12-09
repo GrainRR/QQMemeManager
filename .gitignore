@@ -7,6 +7,9 @@ build/
 dist/
 data/
 exports/
+SnowLuma/
+SnowLuma.staging/
+*.download.zip.part
 *.log
 .DS_Store
 Thumbs.db

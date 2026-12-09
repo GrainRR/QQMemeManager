@@ -18,7 +18,17 @@ from .local_qq_scanner import (
 )
 from .models import ConnectionStatus, LocalQQAccount, QQFaceItem, UploadQueueItem
 from .reorder_planner import compute_move_to_front_plan
-from .snowluma_client import CustomFaceBackend, RawCustomFace
+from .snowluma_client import CustomFaceBackend, MockFaceBackend, RawCustomFace, SnowLumaHttpBackend
+from .snowluma_runtime import (
+    SnowLumaProcessManager,
+    detect_snowluma_dir,
+    ensure_snowluma_onebot_config,
+    install_snowluma_into_dir,
+    parse_url_host_port,
+    probe_webui_alive,
+    read_snowluma_webui_port,
+    resolve_default_snowluma_install_dir,
+)
 from .storage import ConfigStore, MediaCache, WorkspaceStore, build_export_filename, write_zip_archive
 
 
@@ -76,6 +86,218 @@ class ConnectionCheckWorker(QThread):
     def run(self) -> None:
         status: ConnectionStatus = self._backend.check_connection()
         self.result_ready.emit(status)
+
+
+class EnsureSnowLumaWorker(QThread):
+    """Ensure local SnowLuma is installed (if missing) and running before checking connection."""
+
+    progress = Signal(int, int, str)  # current_bytes, total_bytes, status_message
+    runtime_updated = Signal(str, str, str)  # snowluma_dir, snowluma_url, access_token
+    result_ready = Signal(object, bool, int, bool)  # ConnectionStatus, webui_alive, webui_port, install_failed
+
+    def __init__(
+        self,
+        config_store: ConfigStore,
+        snowluma_backend: SnowLumaHttpBackend,
+        process_manager: SnowLumaProcessManager,
+        data_dir: Path,
+        install_dir: Path | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._config_store = config_store
+        self._snowluma_backend = snowluma_backend
+        self._process_manager = process_manager
+        self._data_dir = Path(data_dir)
+        self._install_dir = install_dir
+
+    def _sleep_interruptible(self, seconds: float) -> bool:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if self.isInterruptionRequested():
+                return False
+            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+        return not self.isInterruptionRequested()
+
+    def run(self) -> None:
+        cfg = self._config_store.get()
+        if cfg.mode == "mock":
+            self.result_ready.emit(MockFaceBackend(seed_samples=True).check_connection(), False, 5099, False)
+            return
+
+        host, http_port = parse_url_host_port(cfg.snowluma_url, default_port=3000)
+        local_dir = detect_snowluma_dir(cfg.snowluma_dir)
+        webui_port = read_snowluma_webui_port(local_dir)
+
+        # Sync existing local OneBot access_token/dir before probing
+        if local_dir is not None:
+            suggested_url, synced_token = ensure_snowluma_onebot_config(
+                local_dir,
+                snowluma_url=cfg.snowluma_url,
+                preferred_token=cfg.access_token,
+                target_uin=cfg.selected_qq_uin,
+            )
+            patch: dict[str, object] = {}
+            if str(local_dir) != cfg.snowluma_dir:
+                patch["snowluma_dir"] = str(local_dir)
+            if synced_token and synced_token != cfg.access_token and not cfg.access_token:
+                patch["access_token"] = synced_token
+            if not cfg.snowluma_url:
+                patch["snowluma_url"] = suggested_url
+            if patch:
+                cfg = self._config_store.update(**patch)
+                self.runtime_updated.emit(cfg.snowluma_dir, cfg.snowluma_url, cfg.access_token)
+
+        # 1. Check if OneBot HTTP is already online
+        status = self._snowluma_backend.check_connection()
+        if status.online:
+            self.result_ready.emit(status, True, webui_port, False)
+            return
+
+        if self.isInterruptionRequested():
+            return
+
+        # 2. Check if SnowLuma WebUI is already alive (running externally or by us, waiting QQ login)
+        if probe_webui_alive(webui_port) or self._process_manager.is_running():
+            self.result_ready.emit(status, True, webui_port, False)
+            return
+
+        if not cfg.auto_start_snowluma:
+            self.result_ready.emit(status, False, webui_port, False)
+            return
+
+        # 3. Install SnowLuma into EXE runtime dir if missing locally
+        if local_dir is None:
+            if not cfg.auto_install_snowluma:
+                self.result_ready.emit(
+                    ConnectionStatus(
+                        mode="snowluma",
+                        online=False,
+                        message="未在本机找到 SnowLuma，请在设置中指定目录或启用自动安装",
+                    ),
+                    False,
+                    webui_port,
+                    False,
+                )
+                return
+
+            target_install = self._install_dir or resolve_default_snowluma_install_dir()
+            self.progress.emit(0, 0, f"未检测到本地 SnowLuma，准备安装到 {target_install} ...")
+            try:
+                installed = install_snowluma_into_dir(
+                    target_install,
+                    progress_cb=lambda cur, tot, msg: self.progress.emit(cur, tot, msg),
+                    cancel_check=self.isInterruptionRequested,
+                )
+            except InterruptedError:
+                return
+            except Exception as exc:
+                self.result_ready.emit(
+                    ConnectionStatus(
+                        mode="snowluma",
+                        online=False,
+                        message=f"自动安装 SnowLuma 到 {target_install} 失败: {exc}",
+                    ),
+                    False,
+                    webui_port,
+                    True,
+                )
+                return
+
+            local_dir = installed
+            webui_port = read_snowluma_webui_port(local_dir)
+            suggested_url, synced_token = ensure_snowluma_onebot_config(
+                local_dir,
+                snowluma_url=cfg.snowluma_url,
+                preferred_token=cfg.access_token,
+                target_uin=cfg.selected_qq_uin,
+            )
+            cfg = self._config_store.update(
+                snowluma_dir=str(local_dir),
+                snowluma_url=cfg.snowluma_url or suggested_url,
+                access_token=cfg.access_token or synced_token,
+            )
+            self.runtime_updated.emit(cfg.snowluma_dir, cfg.snowluma_url, cfg.access_token)
+
+        if self.isInterruptionRequested():
+            return
+
+        # 4. Launch SnowLuma in background
+        self.progress.emit(0, 0, "正在自动启动 SnowLuma 并接入 QQ...")
+        try:
+            self._process_manager.start(
+                local_dir,
+                http_port=http_port,
+                log_file=self._data_dir / "snowluma-child.log",
+            )
+        except Exception as exc:
+            self.result_ready.emit(
+                ConnectionStatus(
+                    mode="snowluma",
+                    online=False,
+                    message=f"自动启动 SnowLuma 失败: {exc}",
+                ),
+                False,
+                webui_port,
+                True,
+            )
+            return
+
+        # 5. Wait for SnowLuma WebUI & OneBot HTTP readiness
+        webui_up = False
+        webui_seen_at: float | None = None
+        deadline = time.monotonic() + 18.0
+        while time.monotonic() < deadline:
+            if not self._sleep_interruptible(0.5):
+                return
+            exit_code = self._process_manager.exit_code()
+            if exit_code is not None:
+                tail = self._process_manager.recent_log_tail(6)
+                detail = f"SnowLuma 启动后提前退出 (code={exit_code})" + (f": {tail}" if tail else "")
+                self.result_ready.emit(
+                    ConnectionStatus(mode="snowluma", online=False, message=detail),
+                    False,
+                    webui_port,
+                    True,
+                )
+                return
+
+            st = self._snowluma_backend.check_connection()
+            if st.online:
+                self.result_ready.emit(st, True, webui_port, False)
+                return
+
+            if not webui_up and probe_webui_alive(webui_port, timeout_sec=1.0):
+                webui_up = True
+                webui_seen_at = time.monotonic()
+                self.progress.emit(0, 0, "SnowLuma 已启动，正在等待 QQ 登录接入...")
+
+            # Once WebUI is up, allow up to ~6s for auto-hook to bring OneBot online before settling
+            if webui_up and webui_seen_at is not None and (time.monotonic() - webui_seen_at) >= 6.0:
+                break
+
+        if webui_up:
+            self.result_ready.emit(
+                ConnectionStatus(
+                    mode="snowluma",
+                    online=False,
+                    message=f"SnowLuma 已在后台启动（WebUI: http://127.0.0.1:{webui_port}），等待 QQ 登录接入",
+                ),
+                True,
+                webui_port,
+                False,
+            )
+        else:
+            self.result_ready.emit(
+                ConnectionStatus(
+                    mode="snowluma",
+                    online=False,
+                    message="SnowLuma 启动超时，请检查端口占用或查看运行日志",
+                ),
+                False,
+                webui_port,
+                True,
+            )
 
 
 class FetchQQFacesWorker(QThread):

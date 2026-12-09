@@ -18,6 +18,9 @@ class AppConfig:
     selected_qq_category: str = "personal_emoji"
     snowluma_url: str = "http://127.0.0.1:3000"
     access_token: str = ""
+    auto_start_snowluma: bool = True
+    auto_install_snowluma: bool = True
+    snowluma_dir: str = ""
     default_fetch_count: int = 500
     default_export_dir: str = ""
     request_delay_ms: int = 180
