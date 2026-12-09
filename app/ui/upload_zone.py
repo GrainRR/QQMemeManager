@@ -157,7 +157,7 @@ class UploadZoneWidget(QFrame):
         tb_layout = QVBoxLayout(self.target_banner)
         tb_layout.setContentsMargins(8, 6, 8, 6)
         tb_layout.setSpacing(2)
-        self.target_label = QLabel("将导入右上角登录账号的 QQ 收藏（检测连接中...）")
+        self.target_label = QLabel("将导入已登录账号的 QQ 收藏（检测连接中...）")
         self.target_label.setObjectName("UploadTargetLabel")
         self.target_label.setWordWrap(True)
         tb_layout.addWidget(self.target_label)
@@ -182,13 +182,13 @@ class UploadZoneWidget(QFrame):
         if status and status.online:
             if status.mode == "mock":
                 who = f"Mock 演示 ({status.uin})" if status.uin else "Mock 演示"
-                self.target_label.setText(f"将导入右上角登录账号「{who}」的模拟 QQ 收藏")
+                self.target_label.setText(f"将导入已登录账号「{who}」的模拟 QQ 收藏")
             else:
                 who = f"{status.nickname} ({status.uin})" if status.nickname else (status.uin or "当前 QQ")
-                self.target_label.setText(f"将导入右上角登录账号「{who}」的 QQ 收藏")
+                self.target_label.setText(f"将导入已登录账号「{who}」的 QQ 收藏")
         else:
             self.target_label.setText(
-                "将导入右上角登录账号的 QQ 收藏（当前未连接，可点击右上角「换号」或「重连」）"
+                "将导入已登录账号的 QQ 收藏（当前未连接，可点击右上角「换号」或「重连」）"
             )
 
     def items(self) -> list[UploadQueueItem]:

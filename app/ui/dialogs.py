@@ -600,7 +600,7 @@ class SnowLumaAccountSwitchDialog(QDialog):
         root.addWidget(title)
 
         sub = QLabel(
-            "切换后，顶部右上角当前登录账号及「上传区」默认导入目标将同步变更。\n"
+            "切换后，顶部已登录账号及「上传区」默认导入目标将同步变更。\n"
             "• 若仅登录一个 QQ，可在桌面端换号后点击「重新检测当前连接」；\n"
             "• 若电脑同时多开了多个 QQ，可直接选中目标 QQ 一键注入并切换到其独立端口。"
         )
@@ -685,10 +685,10 @@ class SnowLumaAccountSwitchDialog(QDialog):
     def _format_current_summary(cfg: AppConfig, conn: ConnectionStatus | None) -> str:
         if conn and conn.online:
             if conn.mode == "mock":
-                return f"当前右上角登录账号：Mock 本地演示 ({conn.uin})"
+                return f"当前已登录账号：Mock 本地演示 ({conn.uin})"
             who = f"{conn.nickname} ({conn.uin})" if conn.nickname else conn.uin
-            return f"当前右上角登录账号：{who} · 服务地址 {cfg.snowluma_url}"
-        return f"当前右上角未接入在线 QQ（默认地址 {cfg.snowluma_url}）"
+            return f"当前已登录账号：{who} · 服务地址 {cfg.snowluma_url}"
+        return f"当前未接入已登录 QQ（默认地址 {cfg.snowluma_url}）"
 
     def _set_busy(self, busy: bool, note: str = "") -> None:
         self.btn_refresh.setEnabled(not busy)
@@ -728,7 +728,7 @@ class SnowLumaAccountSwitchDialog(QDialog):
         for idx, cand in enumerate(self._candidates):
             tags: list[str] = []
             if cand.is_current:
-                tags.append("当前右上角")
+                tags.append("当前已登录")
             if cand.snowluma_connected:
                 tags.append("SnowLuma 已接入")
             elif cand.process_running:

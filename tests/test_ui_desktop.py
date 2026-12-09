@@ -464,8 +464,8 @@ def test_upload_zone_target_banner_and_account_switch(tmp_path: Path, monkeypatc
     win.show()
     _pump_until(app, lambda: win._connection is not None and win._connection.online)
 
-    # Mock mode explicitly indicates upload goes to the top-right account
-    assert "右上角登录账号" in win.upload_zone.target_label.text()
+    # Mock mode explicitly indicates upload goes to the logged-in account
+    assert "已登录账号" in win.upload_zone.target_label.text()
     assert "10001" in win.upload_zone.target_label.text()
     assert win.upload_zone.minimumSizeHint().width() <= 325
     assert win.btn_switch_account.text() == "换号"
@@ -477,7 +477,7 @@ def test_upload_zone_target_banner_and_account_switch(tmp_path: Path, monkeypatc
 
     assert "测试小号B (888777666)" in win.conn_label.text()
     target_txt = win.upload_zone.target_label.text()
-    assert "将导入右上角登录账号" in target_txt
+    assert "将导入已登录账号" in target_txt
     assert "测试小号B (888777666)" in target_txt
     assert "QQ 收藏" in target_txt
     saved = win.config_store.get()
