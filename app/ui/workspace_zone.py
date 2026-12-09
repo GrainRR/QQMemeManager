@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 
 from app.core.image_utils import SUPPORTED_IMAGE_EXTS
 from app.core.models import StagedItem
-from app.ui.meme_grid import GridCardEntry, MemeGridView
+from app.ui.meme_grid import GridCardEntry, MemeCardDelegate, MemeGridView
 
 
 class WorkspaceZoneWidget(QFrame):
@@ -27,6 +27,7 @@ class WorkspaceZoneWidget(QFrame):
     sync_order_requested = Signal()
     send_to_upload_requested = Signal(list, bool)  # list[StagedItem], only_local
     preview_requested = Signal(object)  # StagedItem
+    card_size_changed = Signal(int)  # card width in px
     expand_toggled = Signal()
 
     def __init__(self, parent=None) -> None:
@@ -101,11 +102,33 @@ class WorkspaceZoneWidget(QFrame):
         btn_dedup.setProperty("variant", "chip")
         btn_dedup.clicked.connect(self._deduplicate)
 
+        self.btn_zoom_out = QPushButton("缩小")
+        self.btn_zoom_out.setProperty("variant", "chip")
+        self.btn_zoom_out.setToolTip(
+            f"缩小缩略图（下限 {MemeCardDelegate.MIN_CARD_W}px；也可在网格按住 Ctrl + 滚轮缩放）"
+        )
+        self.btn_zoom_out.clicked.connect(lambda: self.step_card_size(-1))
+
+        self.btn_zoom_reset = QPushButton("100%")
+        self.btn_zoom_reset.setProperty("variant", "chip")
+        self.btn_zoom_reset.setToolTip(f"点击恢复默认缩略图大小 ({MemeCardDelegate.DEFAULT_CARD_W}px)")
+        self.btn_zoom_reset.clicked.connect(lambda: self.set_card_size(MemeCardDelegate.DEFAULT_CARD_W))
+
+        self.btn_zoom_in = QPushButton("放大")
+        self.btn_zoom_in.setProperty("variant", "chip")
+        self.btn_zoom_in.setToolTip(
+            f"放大缩略图（上限 {MemeCardDelegate.MAX_CARD_W}px；也可在网格按住 Ctrl + 滚轮缩放）"
+        )
+        self.btn_zoom_in.clicked.connect(lambda: self.step_card_size(1))
+
         sub_row1.addWidget(btn_scan)
         sub_row1.addWidget(btn_sort_desc)
         sub_row1.addWidget(self.btn_sort_name)
         sub_row1.addWidget(self.btn_sort_time)
         sub_row1.addStretch(1)
+        sub_row1.addWidget(self.btn_zoom_out)
+        sub_row1.addWidget(self.btn_zoom_reset)
+        sub_row1.addWidget(self.btn_zoom_in)
 
         self.btn_top = QPushButton("置顶")
         self.btn_top.setProperty("variant", "chip")
@@ -140,6 +163,7 @@ class WorkspaceZoneWidget(QFrame):
         self.grid.order_reordered.connect(self._handle_reordered)
         self.grid.files_dropped.connect(self.add_files_requested.emit)
         self.grid.card_double_clicked.connect(self._on_double_click)
+        self.grid.zoom_step_requested.connect(self.step_card_size)
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._open_context_menu)
         self.grid.selectionModel().selectionChanged.connect(lambda *_: self._update_controls())
@@ -175,6 +199,23 @@ class WorkspaceZoneWidget(QFrame):
 
     def set_expanded(self, expanded: bool) -> None:
         self.btn_expand.setText("还原" if expanded else "全屏")
+
+    def card_size(self) -> int:
+        return self.grid.card_size()
+
+    def set_card_size(self, card_width: int, emit_signal: bool = True) -> int:
+        prev = self.grid.card_size()
+        actual = self.grid.set_card_size(card_width)
+        pct = round(actual * 100 / MemeCardDelegate.DEFAULT_CARD_W)
+        self.btn_zoom_reset.setText(f"{pct}%")
+        self.btn_zoom_out.setEnabled(actual > MemeCardDelegate.MIN_CARD_W)
+        self.btn_zoom_in.setEnabled(actual < MemeCardDelegate.MAX_CARD_W)
+        if emit_signal and actual != prev:
+            self.card_size_changed.emit(actual)
+        return actual
+
+    def step_card_size(self, steps: int) -> int:
+        return self.set_card_size(self.grid.card_size() + steps * MemeCardDelegate.CARD_STEP)
 
     def items(self) -> list[StagedItem]:
         return list(self._items)

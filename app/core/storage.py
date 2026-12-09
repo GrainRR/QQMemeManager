@@ -91,6 +91,7 @@ class ConfigStore:
         fetch_count = max(1, min(2000, int(cfg.default_fetch_count or 500)))
         delay_ms = max(0, min(5000, int(cfg.request_delay_ms if cfg.request_delay_ms is not None else 180)))
         timeout_ms = max(1000, min(120000, int(cfg.timeout_ms or 15000)))
+        card_size = max(82, min(242, int(cfg.workspace_card_size or 122)))
         export_dir = str(cfg.default_export_dir or resolve_default_export_dir(self.data_dir)).strip()
         theme = "light" if cfg.theme == "light" else "dark"
         return AppConfig(
@@ -109,6 +110,7 @@ class ConfigStore:
             default_export_dir=export_dir,
             request_delay_ms=delay_ms,
             timeout_ms=timeout_ms,
+            workspace_card_size=card_size,
             theme=theme,
         )
 

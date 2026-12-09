@@ -126,8 +126,10 @@ class MainWindow(QMainWindow):
         self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
 
         self._build_ui()
-        self.export_zone.set_pull_source(self.config_store.get().pull_source)
-        self._apply_theme(self.config_store.get().theme == "dark")
+        cfg = self.config_store.get()
+        self.export_zone.set_pull_source(cfg.pull_source)
+        self.workspace_zone.set_card_size(cfg.workspace_card_size, emit_signal=False)
+        self._apply_theme(cfg.theme == "dark")
         self._restore_workspace_and_upload()
         self._setup_shortcuts()
         QTimer.singleShot(0, self._apply_default_splitter_sizes)
@@ -306,6 +308,9 @@ class MainWindow(QMainWindow):
         self.workspace_zone.sync_order_requested.connect(self._handle_sync_order_to_qq)
         self.workspace_zone.send_to_upload_requested.connect(self._send_workspace_to_upload)
         self.workspace_zone.preview_requested.connect(self._preview_staged_item)
+        self.workspace_zone.card_size_changed.connect(
+            lambda sz: self.config_store.update(workspace_card_size=sz)
+        )
         self.workspace_zone.expand_toggled.connect(
             lambda: self._set_view_mode("split" if self._view_mode == "workspace" else "workspace")
         )

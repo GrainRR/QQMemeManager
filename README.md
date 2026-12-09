@@ -1,71 +1,104 @@
-# MemeManager · QQNT 表情包工坊（原生桌面版）
+# QQMemeManager · QQNT 表情包工坊（原生桌面版）
 
-基于 **Python + PySide6 (Qt 6)** 实现的纯原生 Windows 桌面图形化工具（非网页版），结合 **本地 QQNT 目录直读** 与 [SnowLuma](https://github.com/TomyJan/SnowLuma) 的 OneBot v11 / WebUI 接口管理 QQNT 收藏表情，可打包为独立单文件 `MemeManager.exe`。
+基于 **Python + PySide6 (Qt 6)** 实现的纯原生 Windows 桌面图形化工具（非网页版），结合 **QQNT 本地数据目录直读** 与 [SnowLuma](https://github.com/TomyJan/SnowLuma) 的 OneBot v11 / WebUI 接口，一站式管理 QQ 收藏表情的导出备份、拖拽排序、批量清理与有序导入，可独立打包为单文件 `MemeManager.exe`。
+
+---
 
 ## 核心功能
 
-1. **导出区（QQ 收藏拉取 / 导出 / 批量删除）**
-   - **本机 QQ 账号直读**：自动扫描 `UserDataInfo.ini` / 已登录 QQNT 账号并支持下拉切换 QQ 号与表情分类（个人收藏表情 / MarketFace 等），带实时拉取与缩略图进度条。
-   - **SnowLuma 协议拉取**：通过 `fetch_custom_face_detail` 拉取收藏并支持大图/动图（`QMovie` & APNG）预览、备注修改（`modify_custom_face`）及批量删除（`delete_custom_face`）。
-   - 支持关键词检索、筛选（「全部」「无备注」「重复MD5」）、导出 `.zip` 或本地文件夹（含 `manifest.json` 元数据），以及从导出目录送入工作区。
+### 1. 导出区（多源拉取 · 导出备份 · 批量删除）
+- **三种拉取来源自由切换**：
+  - **本地 QQNT 账号**：参考 [QQFavoriteExtract](https://github.com/VanillaNahida/QQFavoriteExtract) 思路自动探测 `UserDataInfo.ini` 与已登录 QQNT 账号，支持顶部下拉框切换 QQ 账号与表情分类（`personal_emoji`、`marketface` 等），支持 APNG 转 GIF、MarketFace `.gif` XOR 解密还原及昵称查询缓存。
+  - **SnowLuma 云端**：通过 `fetch_custom_face_detail` 拉取云端收藏，支持备注修改（`modify_custom_face`）、单项置顶（`move_custom_face_to_front`）及批量删除（`delete_custom_face`）。
+  - **Mock 本地演示**：无需登录 QQ 或启动 SnowLuma 即可完整体验核心流程（也可用命令行 `--mock` 启动）。
+- **实时拉取进度条**：拉取与解码缩略图期间实时显示进度条与百分比，完成后自动隐藏。
+- **检索与批量选择**：支持关键词搜索、状态筛选（`全部` / `无备注` / `重复MD5`），支持**按住 Ctrl 进行多选**、Shift 连选、框选及「全选 / 反选 / 选重复 / 清空选」。
+- **导入导出联动**：支持导出 `.zip` 压缩包或本地目录（自动生成编号文件名与 `manifest.json` 清单），也可直接读取本地导出目录恢复排序与备注送入工作区。
 
-2. **工作区（拖拽排序与自由编排）**
-   - 网格卡片拖拽排序，支持多张拖移、文件/目录拖入、按备注排序、按名称排序、按时间排序（点击切换正序 `↑` / 逆序 `↓`）、倒序反转与 MD5 去重。
-   - **同步排序到 QQ 收藏夹**：针对 QQ 协议仅支持单项置顶的特性，采用最长有序后缀规划最少 `move_custom_face_to_front` 步数同步排序与备注。
+### 2. 工作区（拖拽排序 · 缩放预览 · 编排同步）
+- **大视野默认布局**：启动默认最大化窗口，压缩左右两栏为紧凑宽度，将主屏视觉空间优先留给工作区。
+- **灵活排序与缩放**：
+  - 支持卡片拖拽重排（可按住 Ctrl 多选同时拖移）、置顶 / 置底、按备注排序、**按名称排序**、**按时间排序**（点击在正序 `↑` 与逆序 `↓` 间切换）、倒序反转与 MD5 去重；
+  - 工具栏右侧与网格内（`Ctrl + 滚轮`）均支持表情包**缩略图放大与缩小**（`82px ~ 242px`，点击百分比按钮一键恢复默认 `100%` 并记忆偏好）。
+- **同步排序到 QQ 收藏夹**：针对 QQNT 协议仅支持单项置顶的特性，通过最长有序后缀算法规划最少 `move_custom_face_to_front` 操作步数并同步备注修改。
 
-3. **上传区（批量导入 QQ 收藏）**
-   - 支持拖放图片/文件夹、文件选择、`Ctrl+V` 剪贴板粘贴及从工作区按序送入；底部实时注明**将导入已登录账号的 QQ 收藏**。
-   - 自动计算 MD5 查重，支持「跳过已有」「倒序保序上传（使 #1 最终居首）」以及「上传后二次核验」。
+### 3. 上传区（批量有序导入已登录 QQ）
+- 底部实时明确提示**「将导入已登录账号「...」的 QQ 收藏」**，与顶部已登录状态保持同步。
+- 支持拖拽图片/文件夹、选图、`Ctrl+V` 剪贴板直接粘贴截图/表情、以及从工作区按序送入。
+- 支持 **MD5 查重跳过**、**倒序保序上传**（保证列表 `#1` 最终位居 QQ 收藏夹最前方）、以及**导入完成后二次拉取核验**。
 
-4. **SnowLuma 自动托管、自动安装与一键换号**
-   - 启动时自动检测本地 SnowLuma（缺失时可自动下载安装至运行目录并后台启动）。
-   - 右上角提供 **`换号`** 弹窗：支持单 QQ 重连切换以及多开 QQ 场景下通过 WebUI 自动注入进程、分配无冲突本地 OneBot 端口并热重载切换。
-   - 支持 **Mock 本地演示模式**（顶部「换号」或「设置」可随时切换，或使用 `--mock` 启动）。
+### 4. SnowLuma 自动安装、后台托管与一键换号
+- **开箱即用**：软件启动时自动检测本地 SnowLuma；如未找到，可自动从 GitHub Releases 下载并安装到 `.exe` 运行目录的 `SnowLuma/` 下并后台静默启动。
+- **一键换号（`换号` 弹窗）**：
+  - 自动汇总 SnowLuma 在线账号、运行中未接入 QQ 进程（含多开 PID）、历史 `onebot_<uin>.json` 配置及本机已登录 QQ；
+  - 单 QQ 切号可直接点击「重新检测当前连接」；多开 QQ 场景选中目标 QQ 后自动通过 WebUI 注入进程、分配无冲突端口并热重载接入；
+  - 支持自动从配置与 SnowLuma 日志读取、填充并自动升级 `mustChangePassword` 初始管理密码，内置「显示 / 隐藏」切换。
+
+---
+
+## 快速使用（Windows 发行版）
+
+1. 前往 [GitHub Releases](https://github.com/GrainRR/QQMemeManager/releases) 下载最新发布的 `MemeManager.exe`。
+2. 建议单独放在一个英文/中文文件夹中双击运行：
+   - **仅本地导出图片**：软件默认会自动扫描本机已登录 QQ 账号与本地表情目录，下拉选号后即可预览与导出。
+   - **云端同步 / 批量删改与导入 QQ 收藏**：首次打开若本机无 SnowLuma，软件会自动下载安装并启动 SnowLuma（若尚未在 SnowLuma 接入 QQ，可点击顶部「换号」或「打开 SnowLuma 控制台」接入已登录的桌面 QQ）。
+
+---
 
 ## 项目结构
 
 ```text
-MemeManager/
+QQMemeManager/
 ├── app/
-│   ├── main.py                 # 应用入口
+│   ├── main.py                 # 应用入口（支持 --mock / --data-dir）
 │   ├── core/
-│   │   ├── image_utils.py      # 图片格式探测、MD5 与文件名处理
-│   │   ├── local_qq_scanner.py # QQNT 本地账号探测、表情扫描与 APNG/MarketFace 解码
-│   │   ├── models.py           # 配置、账号与表情数据结构
+│   │   ├── image_utils.py      # 图片格式识别、MD5 与安全文件名处理
+│   │   ├── local_qq_scanner.py # QQNT 本地账号扫描、表情读取与 APNG/MarketFace 解码
+│   │   ├── models.py           # 配置、账号、工作区与队列数据模型
 │   │   ├── reorder_planner.py  # 最少置顶步数排序规划算法
 │   │   ├── snowluma_client.py  # OneBot custom_face HTTP 后端与 Mock 后端
-│   │   ├── snowluma_runtime.py # SnowLuma 运行时探测、安装与进程托管
-│   │   ├── snowluma_webui.py   # SnowLuma WebUI 鉴权客户端与多账号切换
-│   │   ├── storage.py          # 配置、媒体缓存、工作区持久化与 ZIP 打包
-│   │   └── workers.py          # QThread 后台任务工人
+│   │   ├── snowluma_runtime.py # SnowLuma 运行时探测、自动下载安装与进程托管
+│   │   ├── snowluma_webui.py   # SnowLuma WebUI 鉴权、日志密码提取与多账号切换
+│   │   ├── storage.py          # 配置持久化、媒体缓存、工作区存储与 ZIP 打包
+│   │   └── workers.py          # PySide6 QThread 后台任务工人
 │   └── ui/
-│       ├── main_window.py      # 主窗口与三区工作台联动
+│       ├── main_window.py      # 主窗口布局与三区工作台联动
 │       ├── export_zone.py      # 导出区面板
-│       ├── workspace_zone.py   # 工作区面板
+│       ├── workspace_zone.py   # 工作区面板（排序、缩放、拖拽编排）
 │       ├── upload_zone.py      # 上传区面板
-│       ├── meme_grid.py        # 自绘卡片网格、动图与拖放模型
-│       ├── dialogs.py          # 设置、换号、大图预览、导出与任务日志弹窗
-│       └── theme.py            # 深浅色主题样式与图标绘制
-├── assets/                     # 应用图标与复选框资源
-├── tests/                      # 单元与 PySide6 桌面端集成测试
+│       ├── meme_grid.py        # 高性能卡片网格、动态缩放与拖拽交互
+│       ├── dialogs.py          # 设置、换号、大图/动图预览、导出与任务监控弹窗
+│       └── theme.py            # 深色 / 浅色主题样式与自绘图标
+├── assets/                     # 应用图标与 UI 静态资源
+├── tests/                      # 单元测试与 PySide6 桌面端集成测试
 ├── MemeManager.spec            # PyInstaller 单文件打包配置
-├── pyproject.toml
-└── requirements.txt
+├── pyproject.toml              # 项目元信息与 pytest 配置
+└── requirements.txt            # Python 依赖清单
 ```
 
-## 开发与打包 `.exe`
+---
+
+## 开发、测试与打包
 
 ```bash
-# 安装依赖
+# 1. 安装依赖（需 Python >= 3.11）
 pip install -r requirements.txt
 
-# 源码运行（或带 --mock 进入演示模式）
+# 2. 源码运行（或带 --mock 进入本地演示模式）
 python -m app.main
 python -m app.main --mock
 
-# 运行全部测试
+# 3. 运行全套单元与桌面 UI 测试
 python -m pytest -v
 
-# 打包单文件 dist/MemeManager.exe
+# 4. 打包独立单文件 dist/MemeManager.exe
 python -m PyInstaller --noconfirm MemeManager.spec
 ```
+
+---
+
+## 致谢与声明
+
+- 协议与进程桥接能力由 [SnowLuma](https://github.com/TomyJan/SnowLuma) 提供支持。
+- 本地 QQNT 收藏目录与缓存结构解析思路参考自 [QQFavoriteExtract](https://github.com/VanillaNahida/QQFavoriteExtract)。
+- 本工具仅用于个人 QQ 表情包的本地备份、整理与管理，请勿用于任何违规用途。

@@ -26,6 +26,7 @@ class AppConfig:
     default_export_dir: str = ""
     request_delay_ms: int = 180
     timeout_ms: int = 15000
+    workspace_card_size: int = 122
     theme: Literal["dark", "light"] = "dark"
 
 

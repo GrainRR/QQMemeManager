@@ -553,3 +553,57 @@ def test_upload_zone_target_banner_and_account_switch(tmp_path: Path, monkeypatc
     win.close()
     win.deleteLater()
     app.processEvents()
+
+
+def test_workspace_thumbnail_zoom_bounds_and_persistence(tmp_path: Path):
+    from app.ui.meme_grid import MemeCardDelegate
+
+    app = QApplication.instance() or QApplication([])
+    data_dir = tmp_path / "data"
+    win = MainWindow(data_dir=data_dir, initial_mode="mock", enable_network_lookup=False)
+    win.show()
+    _pump_until(app, lambda: len(win._qq_faces) == 8)
+
+    wz = win.workspace_zone
+    assert wz.card_size() == MemeCardDelegate.DEFAULT_CARD_W == 122
+    assert wz.btn_zoom_reset.text() == "100%"
+    assert wz.btn_zoom_out.isEnabled() is True
+    assert wz.btn_zoom_in.isEnabled() is True
+
+    # Enlarge step by step up to upper limit
+    for _ in range(10):
+        wz.btn_zoom_in.click()
+    assert wz.card_size() == MemeCardDelegate.MAX_CARD_W == 242
+    assert wz.btn_zoom_in.isEnabled() is False
+    assert wz.btn_zoom_out.isEnabled() is True
+    assert win.config_store.get().workspace_card_size == 242
+
+    # Reset button restores default 122px (100%)
+    wz.btn_zoom_reset.click()
+    assert wz.card_size() == 122
+    assert wz.btn_zoom_reset.text() == "100%"
+
+    # Shrink step by step down to lower limit
+    for _ in range(10):
+        wz.btn_zoom_out.click()
+    assert wz.card_size() == MemeCardDelegate.MIN_CARD_W == 82
+    assert wz.btn_zoom_out.isEnabled() is False
+    assert wz.btn_zoom_in.isEnabled() is True
+    assert win.config_store.get().workspace_card_size == 82
+
+    # Ctrl+wheel signal also steps thumbnail size cleanly
+    wz.grid.zoom_step_requested.emit(1)
+    assert wz.card_size() == 82 + MemeCardDelegate.CARD_STEP == 102
+    assert win.config_store.get().workspace_card_size == 102
+
+    win.close()
+    win.deleteLater()
+    app.processEvents()
+
+    # Re-opening MainWindow restores persisted card size
+    win2 = MainWindow(data_dir=data_dir, initial_mode="mock", enable_network_lookup=False)
+    assert win2.workspace_zone.card_size() == 102
+    assert win2.workspace_zone.btn_zoom_reset.text() == f"{round(102 * 100 / 122)}%"
+    win2.close()
+    win2.deleteLater()
+    app.processEvents()

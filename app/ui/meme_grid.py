@@ -91,15 +91,26 @@ class MemeListModel(QAbstractListModel):
 
 
 class MemeCardDelegate(QStyledItemDelegate):
-    CARD_W = 122
-    CARD_H = 148
+    MIN_CARD_W = 82
+    DEFAULT_CARD_W = 122
+    MAX_CARD_W = 242
+    CARD_STEP = 20
+    CAPTION_EXTRA_H = 26
 
     def __init__(self, palette: ThemePalette, parent=None) -> None:
         super().__init__(parent)
         self.palette = palette
+        self.card_w = self.DEFAULT_CARD_W
+        self.card_h = self.DEFAULT_CARD_W + self.CAPTION_EXTRA_H
+
+    def set_card_width(self, card_w: int) -> int:
+        clamped = max(self.MIN_CARD_W, min(self.MAX_CARD_W, int(card_w)))
+        self.card_w = clamped
+        self.card_h = clamped + self.CAPTION_EXTRA_H
+        return clamped
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
-        return QSize(self.CARD_W, self.CARD_H)
+        return QSize(self.card_w, self.card_h)
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         entry: GridCardEntry | None = index.data(Qt.ItemDataRole.UserRole)
@@ -152,6 +163,9 @@ class MemeCardDelegate(QStyledItemDelegate):
         painter.restore()
 
         # Order index badge (#N)
+        compact = rect.width() < 96
+        pill_pt = 7 if compact else 8
+        pill_h = 14 if compact else 16
         order_text = f"#{index.row() + 1}"
         self._draw_pill(
             painter,
@@ -159,6 +173,8 @@ class MemeCardDelegate(QStyledItemDelegate):
             order_text,
             QColor(15, 23, 42, 185),
             QColor("#FFFFFF"),
+            font_pt=pill_pt,
+            height=pill_h,
         )
 
         # Selection check indicator top-right
@@ -176,13 +192,16 @@ class MemeCardDelegate(QStyledItemDelegate):
             painter.drawPath(chk_path)
 
         # Bottom-left badge (source or upload status)
+        badge_y = thumb_rect.bottom() - (pill_h + 3)
         if entry.sub_badge:
             self._draw_pill(
                 painter,
-                QPoint(thumb_rect.left() + 4, thumb_rect.bottom() - 19),
+                QPoint(thumb_rect.left() + 4, badge_y),
                 entry.sub_badge,
                 QColor(entry.sub_badge_color),
                 QColor("#FFFFFF"),
+                font_pt=pill_pt,
+                height=pill_h,
             )
 
         # Bottom-right badge (extra status / GIF)
@@ -190,16 +209,18 @@ class MemeCardDelegate(QStyledItemDelegate):
         right_color = entry.extra_badge_color if entry.extra_badge else "#334155"
         if right_label:
             font = QFont(painter.font())
-            font.setPointSize(8)
+            font.setPointSize(pill_pt)
             font.setBold(True)
             fm = QFontMetrics(font)
-            w = fm.horizontalAdvance(right_label) + 10
+            w = fm.horizontalAdvance(right_label) + (8 if compact else 10)
             self._draw_pill(
                 painter,
-                QPoint(thumb_rect.right() - w - 3, thumb_rect.bottom() - 19),
+                QPoint(thumb_rect.right() - w - 3, badge_y),
                 right_label,
                 QColor(right_color),
                 QColor("#FFFFFF"),
+                font_pt=pill_pt,
+                height=pill_h,
             )
 
         # Caption row at bottom
@@ -236,16 +257,18 @@ class MemeCardDelegate(QStyledItemDelegate):
         text: str,
         bg: QColor,
         fg: QColor,
+        font_pt: int = 8,
+        height: int = 16,
     ) -> None:
         painter.save()
         font = QFont(painter.font())
-        font.setPointSize(8)
+        font.setPointSize(font_pt)
         font.setBold(True)
         painter.setFont(font)
         fm = QFontMetrics(font)
-        w = fm.horizontalAdvance(text) + 10
-        h = 16
-        r = QRect(top_left.x(), top_left.y(), w, h)
+        pad_x = 8 if font_pt < 8 else 10
+        w = fm.horizontalAdvance(text) + pad_x
+        r = QRect(top_left.x(), top_left.y(), w, height)
         path = QPainterPath()
         path.addRoundedRect(r, 4, 4)
         painter.fillPath(path, bg)
@@ -260,6 +283,7 @@ class MemeGridView(QListView):
     order_reordered = Signal(list, int)  # dragged_rows: list[int], insert_before_row: int
     files_dropped = Signal(list)  # list[str] file or folder paths
     card_double_clicked = Signal(int)  # row
+    zoom_step_requested = Signal(int)  # +1 enlarge, -1 shrink
 
     def __init__(self, enable_reorder: bool = False, empty_hint: str = "", parent=None) -> None:
         super().__init__(parent)
@@ -301,6 +325,24 @@ class MemeGridView(QListView):
     def apply_theme(self, dark: bool) -> None:
         self._delegate.palette = get_palette(dark)
         self.viewport().update()
+
+    def card_size(self) -> int:
+        return self._delegate.card_w
+
+    def set_card_size(self, card_width: int) -> int:
+        clamped = self._delegate.set_card_width(card_width)
+        self.doItemsLayout()
+        self.viewport().update()
+        return clamped
+
+    def wheelEvent(self, event) -> None:
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            delta = event.angleDelta().y()
+            if delta != 0:
+                self.zoom_step_requested.emit(1 if delta > 0 else -1)
+                event.accept()
+                return
+        super().wheelEvent(event)
 
     def selected_rows(self) -> list[int]:
         return sorted({idx.row() for idx in self.selectionModel().selectedIndexes()})
