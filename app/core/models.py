@@ -21,6 +21,7 @@ class AppConfig:
     auto_start_snowluma: bool = True
     auto_install_snowluma: bool = True
     snowluma_dir: str = ""
+    snowluma_webui_password: str = ""
     default_fetch_count: int = 500
     default_export_dir: str = ""
     request_delay_ms: int = 180

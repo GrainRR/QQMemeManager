@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.core.image_utils import SUPPORTED_IMAGE_EXTS
-from app.core.models import UploadQueueItem
+from app.core.models import ConnectionStatus, UploadQueueItem
 from app.ui.meme_grid import GridCardEntry, MemeGridView
 
 STATUS_META: dict[str, tuple[str, str]] = {
@@ -152,6 +152,17 @@ class UploadZoneWidget(QFrame):
         f_layout.addWidget(self.chk_preserve_order)
         f_layout.addWidget(self.chk_verify)
 
+        self.target_banner = QFrame()
+        self.target_banner.setObjectName("UploadTargetBanner")
+        tb_layout = QVBoxLayout(self.target_banner)
+        tb_layout.setContentsMargins(8, 6, 8, 6)
+        tb_layout.setSpacing(2)
+        self.target_label = QLabel("将导入右上角登录账号的 QQ 收藏（检测连接中...）")
+        self.target_label.setObjectName("UploadTargetLabel")
+        self.target_label.setWordWrap(True)
+        tb_layout.addWidget(self.target_label)
+        f_layout.addWidget(self.target_banner)
+
         self.btn_start = QPushButton("批量导入 QQ (0 待执行)")
         self.btn_start.setProperty("variant", "violet")
         self.btn_start.clicked.connect(
@@ -166,6 +177,19 @@ class UploadZoneWidget(QFrame):
 
     def set_expanded(self, expanded: bool) -> None:
         self.btn_expand.setText("还原" if expanded else "全屏")
+
+    def set_target_account(self, status: ConnectionStatus | None) -> None:
+        if status and status.online:
+            if status.mode == "mock":
+                who = f"Mock 演示 ({status.uin})" if status.uin else "Mock 演示"
+                self.target_label.setText(f"将导入右上角登录账号「{who}」的模拟 QQ 收藏")
+            else:
+                who = f"{status.nickname} ({status.uin})" if status.nickname else (status.uin or "当前 QQ")
+                self.target_label.setText(f"将导入右上角登录账号「{who}」的 QQ 收藏")
+        else:
+            self.target_label.setText(
+                "将导入右上角登录账号的 QQ 收藏（当前未连接，可点击右上角「换号」或「重连」）"
+            )
 
     def items(self) -> list[UploadQueueItem]:
         return list(self._items)

@@ -58,7 +58,13 @@ from app.core.workers import (
     ReorderSyncWorker,
     ScanLocalAccountsWorker,
 )
-from app.ui.dialogs import ExportOptionsDialog, LightboxDialog, SettingsDialog, TaskDockPanel
+from app.ui.dialogs import (
+    ExportOptionsDialog,
+    LightboxDialog,
+    SettingsDialog,
+    SnowLumaAccountSwitchDialog,
+    TaskDockPanel,
+)
 from app.ui.export_zone import ExportZoneWidget
 from app.ui.theme import build_app_icon, build_stylesheet
 from app.ui.upload_zone import UploadZoneWidget
@@ -187,6 +193,9 @@ class MainWindow(QMainWindow):
         self.conn_dot.setStyleSheet("color: #94A3B8; font-size: 12px;")
         self.conn_label = QLabel("检测连接中...")
         self.conn_label.setStyleSheet("font-size: 12px; font-weight: 600;")
+        self.btn_switch_account = QPushButton("换号")
+        self.btn_switch_account.setToolTip("切换 SnowLuma 当前登录的 QQ 账号")
+        self.btn_switch_account.clicked.connect(self._open_snowluma_switch_dialog)
         conn_btn_refresh = QPushButton("重连")
         conn_btn_refresh.clicked.connect(self._check_connection_and_load)
 
@@ -202,6 +211,7 @@ class MainWindow(QMainWindow):
 
         h_layout.addWidget(self.conn_dot)
         h_layout.addWidget(self.conn_label)
+        h_layout.addWidget(self.btn_switch_account)
         h_layout.addWidget(conn_btn_refresh)
         h_layout.addWidget(self.btn_tasks)
         h_layout.addWidget(btn_settings)
@@ -547,6 +557,7 @@ class MainWindow(QMainWindow):
             return
         self._connection = status
         self.export_zone.set_snowluma_account(status)
+        self.upload_zone.set_target_account(status)
         if status.online:
             self.btn_open_webui.hide()
             self.snowluma_progress_bar.hide()
@@ -595,6 +606,52 @@ class MainWindow(QMainWindow):
         self.export_zone.set_pull_source("mock")
         self._check_connection(auto_fetch=True)
         self._show_toast("已切换到 Mock 本地演示模式")
+
+    def _open_snowluma_switch_dialog(self) -> None:
+        dlg = SnowLumaAccountSwitchDialog(
+            config_store=self.config_store,
+            connection=self._connection,
+            local_accounts=self._local_accounts,
+            webui_port=self._snowluma_webui_port,
+            parent=self,
+        )
+        dlg.account_switched.connect(self._on_snowluma_account_switched)
+        dlg.switch_to_mock_requested.connect(self._switch_to_mock)
+        dlg.exec()
+
+    def _on_snowluma_account_switched(
+        self,
+        status: ConnectionStatus,
+        next_url: str,
+        next_token: str,
+        used_pw: str,
+    ) -> None:
+        if self._closing:
+            return
+        if self._ensure_worker is not None and self._ensure_worker.isRunning():
+            self._ensure_worker.requestInterruption()
+        self.snowluma_progress_bar.hide()
+        cfg = self.config_store.get()
+        patch: dict[str, object] = {
+            "mode": "snowluma",
+            "snowluma_url": next_url or cfg.snowluma_url,
+            "access_token": next_token,
+        }
+        if used_pw:
+            patch["snowluma_webui_password"] = used_pw
+        if cfg.pull_source == "mock":
+            patch["pull_source"] = "snowluma"
+        updated = self.config_store.update(**patch)
+        if cfg.pull_source == "mock":
+            self.export_zone.set_pull_source("snowluma")
+        self._on_connection_checked(
+            status,
+            None,
+            auto_fetch=(updated.pull_source == "snowluma"),
+            webui_alive=True,
+        )
+        who = f"{status.nickname or 'QQ'} ({status.uin})" if status.uin else "SnowLuma QQ"
+        self._show_toast(f"已切换 SnowLuma 登录账号：{who}")
 
     def _open_settings(self) -> None:
         dlg = SettingsDialog(self.config_store.get(), self._connection, self)

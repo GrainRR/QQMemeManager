@@ -4,8 +4,8 @@ import io
 from collections.abc import Callable
 
 from PIL import Image, ImageSequence
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -16,6 +16,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -26,10 +28,16 @@ from PySide6.QtWidgets import (
 
 from app.core.image_utils import detect_image_format, format_bytes
 from app.core.local_qq_scanner import is_apng_bytes
-from app.core.models import AppConfig, ConnectionStatus
+from app.core.models import AppConfig, ConnectionStatus, LocalQQAccount
 from app.core.snowluma_client import CustomFaceBackend, MockFaceBackend, SnowLumaHttpBackend
-from app.core.snowluma_runtime import resolve_default_snowluma_install_dir
-from app.core.workers import ConnectionCheckWorker, PausableWorker
+from app.core.snowluma_runtime import SnowLumaAccountCandidate, resolve_default_snowluma_install_dir
+from app.core.storage import ConfigStore
+from app.core.workers import (
+    ConnectionCheckWorker,
+    DiscoverSnowLumaAccountsWorker,
+    PausableWorker,
+    SwitchSnowLumaAccountWorker,
+)
 from app.ui.theme import get_palette
 
 
@@ -556,3 +564,267 @@ class TaskDockPanel(QFrame):
     def _cancel_worker(self) -> None:
         if self._worker:
             self._worker.cancel()
+
+
+class SnowLumaAccountSwitchDialog(QDialog):
+    # status, snowluma_url, access_token, used_webui_password
+    account_switched = Signal(object, str, str, str)
+    switch_to_mock_requested = Signal()
+
+    def __init__(
+        self,
+        config_store: ConfigStore,
+        connection: ConnectionStatus | None,
+        local_accounts: list[LocalQQAccount] | None = None,
+        webui_port: int = 5099,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("SnowLuma 换号 · 切换登录 QQ")
+        self.setMinimumWidth(560)
+        self._config_store = config_store
+        self._connection = connection
+        self._local_accounts = list(local_accounts or [])
+        self._webui_port = webui_port or 5099
+        self._discover_worker: DiscoverSnowLumaAccountsWorker | None = None
+        self._switch_worker: SwitchSnowLumaAccountWorker | None = None
+        self._candidates: list[SnowLumaAccountCandidate] = []
+
+        cfg = self._config_store.get()
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(10)
+
+        title = QLabel("切换 SnowLuma 登录 QQ 账号")
+        title.setObjectName("ZoneTitle")
+        root.addWidget(title)
+
+        sub = QLabel(
+            "切换后，顶部右上角当前登录账号及「上传区」默认导入目标将同步变更。\n"
+            "• 若仅登录一个 QQ，可在桌面端换号后点击「重新检测当前连接」；\n"
+            "• 若电脑同时多开了多个 QQ，可直接选中目标 QQ 一键注入并切换到其独立端口。"
+        )
+        sub.setObjectName("MutedLabel")
+        sub.setWordWrap(True)
+        root.addWidget(sub)
+
+        cur_card = QFrame()
+        cur_card.setObjectName("ZoneSubBar")
+        cc_layout = QHBoxLayout(cur_card)
+        cc_layout.setContentsMargins(12, 8, 12, 8)
+        self.current_label = QLabel(self._format_current_summary(cfg, connection))
+        self.current_label.setWordWrap(True)
+        cc_layout.addWidget(self.current_label)
+        root.addWidget(cur_card)
+
+        list_header = QHBoxLayout()
+        list_lbl = QLabel("可用 QQ 账号（已接入 / 运行中进程 / 本机历史账号）")
+        list_lbl.setStyleSheet("font-weight: 600;")
+        self.btn_refresh = QPushButton("刷新检测")
+        self.btn_refresh.clicked.connect(self._start_discovery)
+        list_header.addWidget(list_lbl, 1)
+        list_header.addWidget(self.btn_refresh)
+        root.addLayout(list_header)
+
+        self.account_list = QListWidget()
+        self.account_list.setMinimumHeight(180)
+        self.account_list.currentItemChanged.connect(self._on_list_selection_changed)
+        self.account_list.itemDoubleClicked.connect(lambda _item: self._trigger_switch_selected())
+        root.addWidget(self.account_list)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        self.edit_target_uin = QLineEdit()
+        self.edit_target_uin.setPlaceholderText("从上方选择，或手动输入目标 QQ 号（留空则重新检测当前连接）")
+        self.edit_webui_pw = QLineEdit(cfg.snowluma_webui_password)
+        self.edit_webui_pw.setEchoMode(QLineEdit.EchoMode.Password)
+        self.edit_webui_pw.setPlaceholderText("仅当自动多开接入 QQ 或重配 OneBot 端口时需要（首次托管已自动记住）")
+        form.addRow("目标 QQ 号", self.edit_target_uin)
+        form.addRow("WebUI 管理密码", self.edit_webui_pw)
+        root.addLayout(form)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(6)
+        self.progress_bar.hide()
+        root.addWidget(self.progress_bar)
+
+        self.status_label = QLabel("")
+        self.status_label.setObjectName("MutedLabel")
+        self.status_label.setWordWrap(True)
+        root.addWidget(self.status_label)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btn_recheck = QPushButton("重新检测当前连接")
+        self.btn_recheck.clicked.connect(lambda: self._start_switch("", None))
+        self.btn_open_webui = QPushButton("打开 WebUI 控制台")
+        self.btn_open_webui.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(f"http://127.0.0.1:{self._webui_port}"))
+        )
+        btn_row.addWidget(self.btn_recheck)
+        btn_row.addWidget(self.btn_open_webui)
+        if cfg.mode != "mock":
+            self.btn_mock = QPushButton("切换 Mock 演示")
+            self.btn_mock.clicked.connect(self._switch_to_mock)
+            btn_row.addWidget(self.btn_mock)
+        btn_row.addStretch(1)
+
+        btn_close = QPushButton("关闭")
+        btn_close.clicked.connect(self.reject)
+        self.btn_switch = QPushButton("切换到选中 QQ")
+        self.btn_switch.setProperty("variant", "primary")
+        self.btn_switch.clicked.connect(self._trigger_switch_selected)
+        btn_row.addWidget(btn_close)
+        btn_row.addWidget(self.btn_switch)
+        root.addLayout(btn_row)
+
+        QTimer.singleShot(0, self._start_discovery)
+
+    @staticmethod
+    def _format_current_summary(cfg: AppConfig, conn: ConnectionStatus | None) -> str:
+        if conn and conn.online:
+            if conn.mode == "mock":
+                return f"当前右上角登录账号：Mock 本地演示 ({conn.uin})"
+            who = f"{conn.nickname} ({conn.uin})" if conn.nickname else conn.uin
+            return f"当前右上角登录账号：{who} · 服务地址 {cfg.snowluma_url}"
+        return f"当前右上角未接入在线 QQ（默认地址 {cfg.snowluma_url}）"
+
+    def _set_busy(self, busy: bool, note: str = "") -> None:
+        self.btn_refresh.setEnabled(not busy)
+        self.btn_recheck.setEnabled(not busy)
+        self.btn_switch.setEnabled(not busy)
+        if busy:
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.show()
+        else:
+            self.progress_bar.hide()
+        if note:
+            self.status_label.setText(note)
+
+    def _start_discovery(self) -> None:
+        if self._discover_worker is not None and self._discover_worker.isRunning():
+            return
+        self._set_busy(True, "正在探测 SnowLuma 在线账号、QQ 进程与本机登录记录...")
+        worker = DiscoverSnowLumaAccountsWorker(
+            config_store=self._config_store,
+            current_connection=self._connection,
+            local_accounts=self._local_accounts,
+            webui_port=self._webui_port,
+            webui_password=self.edit_webui_pw.text().strip(),
+            parent=self,
+        )
+        self._discover_worker = worker
+        worker.accounts_ready.connect(self._on_discovery_ready)
+        worker.start()
+
+    def _on_discovery_ready(self, candidates: list, webui_auth: bool, hint: str) -> None:
+        self._discover_worker = None
+        self._set_busy(False)
+        self._candidates = list(candidates)
+        self.account_list.clear()
+
+        selected_row = 0
+        for idx, cand in enumerate(self._candidates):
+            tags: list[str] = []
+            if cand.is_current:
+                tags.append("当前右上角")
+            if cand.snowluma_connected:
+                tags.append("SnowLuma 已接入")
+            elif cand.process_running:
+                tags.append(f"QQ 运行中·待接入 PID={cand.process_pid or '?'}")
+            if cand.has_onebot_config:
+                tags.append("有 OneBot 配置")
+            if cand.local_detected:
+                tags.append("本机已登录")
+
+            name_part = f"{cand.nickname} ({cand.uin})" if cand.nickname else cand.uin
+            tag_part = " | ".join(tags)
+            endpoint_part = f" · {cand.http_url}" if cand.http_url else ""
+            item = QListWidgetItem(f"{name_part}   [{tag_part}]{endpoint_part}")
+            item.setData(Qt.ItemDataRole.UserRole, cand)
+            self.account_list.addItem(item)
+            if not cand.is_current and selected_row == 0 and idx > 0:
+                selected_row = idx
+
+        if self._candidates:
+            self.account_list.setCurrentRow(selected_row)
+            if webui_auth:
+                self.status_label.setText(f"已连接 SnowLuma WebUI，共发现 {len(self._candidates)} 个可用账号。")
+            else:
+                self.status_label.setText(hint or f"共发现 {len(self._candidates)} 个候选 QQ 账号。")
+        else:
+            self.status_label.setText(
+                hint or "暂未探测到可切换的 QQ 账号。请先在电脑上登录 QQ，或直接输入目标 QQ 号切换。"
+            )
+
+    def _on_list_selection_changed(self, current: QListWidgetItem | None, _prev: QListWidgetItem | None) -> None:
+        if current is None:
+            return
+        cand = current.data(Qt.ItemDataRole.UserRole)
+        if isinstance(cand, SnowLumaAccountCandidate):
+            self.edit_target_uin.setText(cand.uin)
+
+    def _selected_pid_for_uin(self, uin: str) -> int | None:
+        for cand in self._candidates:
+            if cand.uin == uin and cand.process_pid is not None:
+                return cand.process_pid
+        return None
+
+    def _trigger_switch_selected(self) -> None:
+        target_uin = self.edit_target_uin.text().strip()
+        if not target_uin and self.account_list.currentItem() is not None:
+            cand = self.account_list.currentItem().data(Qt.ItemDataRole.UserRole)
+            if isinstance(cand, SnowLumaAccountCandidate):
+                target_uin = cand.uin
+        self._start_switch(target_uin, self._selected_pid_for_uin(target_uin))
+
+    def _start_switch(self, target_uin: str, target_pid: int | None) -> None:
+        if self._switch_worker is not None and self._switch_worker.isRunning():
+            return
+        self._set_busy(
+            True,
+            f"正在切换到 QQ {target_uin}..." if target_uin else "正在重新检测当前 SnowLuma QQ 连接...",
+        )
+        worker = SwitchSnowLumaAccountWorker(
+            config_store=self._config_store,
+            target_uin=target_uin,
+            target_pid=target_pid,
+            webui_password=self.edit_webui_pw.text().strip(),
+            webui_port=self._webui_port,
+            parent=self,
+        )
+        self._switch_worker = worker
+        worker.progress_note.connect(lambda msg: self.status_label.setText(msg))
+        worker.switch_finished.connect(self._on_switch_finished)
+        worker.start()
+
+    def _on_switch_finished(
+        self,
+        ok: bool,
+        message: str,
+        next_url: str,
+        next_token: str,
+        status: ConnectionStatus,
+        used_pw: str,
+    ) -> None:
+        self._switch_worker = None
+        self._set_busy(False, message)
+        if ok:
+            self._connection = status
+            self.current_label.setText(self._format_current_summary(self._config_store.get(), status))
+            self.account_switched.emit(status, next_url, next_token, used_pw)
+            self.accept()
+        else:
+            self.status_label.setStyleSheet("color: #F59E0B; font-size: 12px;")
+
+    def _switch_to_mock(self) -> None:
+        self.switch_to_mock_requested.emit()
+        self.accept()
+
+    def closeEvent(self, event) -> None:
+        for w in (self._discover_worker, self._switch_worker):
+            if w is not None and w.isRunning():
+                w.requestInterruption()
+                w.wait(2000)
+        super().closeEvent(event)

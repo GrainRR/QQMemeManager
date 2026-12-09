@@ -449,3 +449,82 @@ def test_workspace_sort_by_name_and_time_toggle(tmp_path: Path):
     win.close()
     win.deleteLater()
     app.processEvents()
+
+
+def test_upload_zone_target_banner_and_account_switch(tmp_path: Path, monkeypatch):
+    from app.core.models import ConnectionStatus
+    from app.core.snowluma_client import SnowLumaHttpBackend
+    from app.core.snowluma_runtime import SnowLumaAccountCandidate
+    from app.ui.dialogs import SnowLumaAccountSwitchDialog
+
+    monkeypatch.setattr(SnowLumaHttpBackend, "fetch_custom_face_details", lambda self, count=500: [])
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(data_dir=tmp_path / "data", initial_mode="mock", enable_network_lookup=False)
+    win.show()
+    _pump_until(app, lambda: win._connection is not None and win._connection.online)
+
+    # Mock mode explicitly indicates upload goes to the top-right account
+    assert "右上角登录账号" in win.upload_zone.target_label.text()
+    assert "10001" in win.upload_zone.target_label.text()
+    assert win.upload_zone.minimumSizeHint().width() <= 325
+    assert win.btn_switch_account.text() == "换号"
+
+    # Switching SnowLuma account updates top-right badge, Upload Zone notice, and config_store
+    status_b = ConnectionStatus(mode="snowluma", online=True, uin="888777666", nickname="测试小号B")
+    win._on_snowluma_account_switched(status_b, "http://127.0.0.1:3015", "tok-b", "SL!Pw123456")
+    _pump_until(app, lambda: "888777666" in win.conn_label.text())
+
+    assert "测试小号B (888777666)" in win.conn_label.text()
+    target_txt = win.upload_zone.target_label.text()
+    assert "将导入右上角登录账号" in target_txt
+    assert "测试小号B (888777666)" in target_txt
+    assert "QQ 收藏" in target_txt
+    saved = win.config_store.get()
+    assert saved.snowluma_url == "http://127.0.0.1:3015"
+    assert saved.access_token == "tok-b"
+    assert saved.snowluma_webui_password == "SL!Pw123456"
+
+    # Verify SnowLumaAccountSwitchDialog lists candidates and triggers switch cleanly
+    from app.core import workers as wk
+
+    cands = [
+        SnowLumaAccountCandidate(uin="888777666", nickname="测试小号B", is_current=True, snowluma_connected=True),
+        SnowLumaAccountCandidate(uin="999000111", nickname="小号C", process_running=True, process_pid=303),
+    ]
+    monkeypatch.setattr(
+        wk,
+        "gather_snowluma_account_candidates",
+        lambda **kwargs: (cands, True, ""),
+    )
+    monkeypatch.setattr(
+        wk,
+        "switch_snowluma_account",
+        lambda **kwargs: (
+            "http://127.0.0.1:3018",
+            "tok-c",
+            ConnectionStatus(mode="snowluma", online=True, uin="999000111", nickname="小号C"),
+            "SL!Pw123456",
+        ),
+    )
+
+    dlg = SnowLumaAccountSwitchDialog(win.config_store, win._connection, parent=win)
+    dlg.account_switched.connect(win._on_snowluma_account_switched)
+    dlg.show()
+    _pump_until(app, lambda: dlg.account_list.count() == 2 and dlg._discover_worker is None)
+
+    assert "888777666" in dlg.account_list.item(0).text()
+    assert "999000111" in dlg.account_list.item(1).text()
+    dlg.account_list.setCurrentRow(1)
+    assert dlg.edit_target_uin.text() == "999000111"
+
+    dlg.btn_switch.click()
+    _pump_until(app, lambda: not dlg.isVisible() and "999000111" in win.conn_label.text())
+
+    assert "小号C (999000111)" in win.upload_zone.target_label.text()
+    assert win.config_store.get().snowluma_url == "http://127.0.0.1:3018"
+
+    dlg.deleteLater()
+    win.close()
+    win.deleteLater()
+    app.processEvents()

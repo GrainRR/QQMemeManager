@@ -104,6 +104,7 @@ class ConfigStore:
             auto_start_snowluma=bool(cfg.auto_start_snowluma),
             auto_install_snowluma=bool(cfg.auto_install_snowluma),
             snowluma_dir=str(cfg.snowluma_dir or "").strip(),
+            snowluma_webui_password=str(cfg.snowluma_webui_password or ""),
             default_fetch_count=fetch_count,
             default_export_dir=export_dir,
             request_delay_ms=delay_ms,

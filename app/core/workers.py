@@ -20,14 +20,19 @@ from .models import ConnectionStatus, LocalQQAccount, QQFaceItem, UploadQueueIte
 from .reorder_planner import compute_move_to_front_plan
 from .snowluma_client import CustomFaceBackend, MockFaceBackend, RawCustomFace, SnowLumaHttpBackend
 from .snowluma_runtime import (
+    SnowLumaAccountCandidate,
     SnowLumaProcessManager,
     detect_snowluma_dir,
     ensure_snowluma_onebot_config,
+    gather_snowluma_account_candidates,
+    generate_webui_password,
     install_snowluma_into_dir,
     parse_url_host_port,
     probe_webui_alive,
     read_snowluma_webui_port,
     resolve_default_snowluma_install_dir,
+    resolve_snowluma_launch_cmd,
+    switch_snowluma_account,
 )
 from .storage import ConfigStore, MediaCache, WorkspaceStore, build_export_filename, write_zip_archive
 
@@ -222,13 +227,24 @@ class EnsureSnowLumaWorker(QThread):
         if self.isInterruptionRequested():
             return
 
-        # 4. Launch SnowLuma in background
+        # 4. Launch SnowLuma in background (seed headless WebUI bootstrap password if uninitialized)
+        launch = resolve_snowluma_launch_cmd(local_dir)
+        work_dir = launch[1] if launch else local_dir
+        if not cfg.snowluma_webui_password and not (work_dir / "config" / "webui.json").is_file():
+            cfg = self._config_store.update(snowluma_webui_password=generate_webui_password())
+
         self.progress.emit(0, 0, "正在自动启动 SnowLuma 并接入 QQ...")
         try:
+            extra_env = (
+                {"SNOWLUMA_WEBUI_BOOTSTRAP_PASSWORD": cfg.snowluma_webui_password}
+                if cfg.snowluma_webui_password
+                else None
+            )
             self._process_manager.start(
                 local_dir,
                 http_port=http_port,
                 log_file=self._data_dir / "snowluma-child.log",
+                extra_env=extra_env,
             )
         except Exception as exc:
             self.result_ready.emit(
@@ -840,3 +856,114 @@ class ExportZipWorker(PausableWorker):
 
         summary = f"ZIP 导出完成：成功 {count}，失败 {failed}"
         self.finished_summary.emit(failed == 0 and not self.is_cancelled, summary, {"zip_path": self._zip_path})
+
+
+class DiscoverSnowLumaAccountsWorker(QThread):
+    accounts_ready = Signal(list, bool, str)  # candidates, webui_authenticated, hint
+
+    def __init__(
+        self,
+        config_store: ConfigStore,
+        current_connection: ConnectionStatus | None = None,
+        local_accounts: list[LocalQQAccount] | None = None,
+        webui_port: int | None = None,
+        webui_password: str = "",
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._config_store = config_store
+        self._current_connection = current_connection
+        self._local_accounts = list(local_accounts or [])
+        self._webui_port = webui_port
+        self._webui_password = webui_password
+
+    def run(self) -> None:
+        cfg = self._config_store.get()
+        local_accounts = self._local_accounts
+        if not local_accounts:
+            try:
+                _root, local_accounts = detect_qq_accounts(cfg.tencent_files_dir, NicknameCache(self._config_store.data_dir))
+            except Exception:
+                local_accounts = []
+        candidates, auth_ok, hint = gather_snowluma_account_candidates(
+            cfg=cfg,
+            current_connection=self._current_connection,
+            local_accounts=local_accounts,
+            webui_port=self._webui_port,
+            webui_password=self._webui_password,
+        )
+        if not self.isInterruptionRequested():
+            self.accounts_ready.emit(candidates, auth_ok, hint)
+
+
+class SwitchSnowLumaAccountWorker(QThread):
+    progress_note = Signal(str)
+    # ok, message, snowluma_url, access_token, status, used_webui_password
+    switch_finished = Signal(bool, str, str, str, object, str)
+
+    def __init__(
+        self,
+        config_store: ConfigStore,
+        target_uin: str,
+        target_pid: int | None = None,
+        webui_password: str = "",
+        webui_port: int | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._config_store = config_store
+        self._target_uin = target_uin
+        self._target_pid = target_pid
+        self._webui_password = webui_password
+        self._webui_port = webui_port
+
+    def run(self) -> None:
+        cfg = self._config_store.get()
+        try:
+            next_url, next_token, status, used_pw = switch_snowluma_account(
+                target_uin=self._target_uin,
+                cfg=cfg,
+                target_pid=self._target_pid,
+                webui_password=self._webui_password,
+                webui_port=self._webui_port,
+                progress_cb=lambda msg: self.progress_note.emit(msg),
+            )
+            if self.isInterruptionRequested():
+                return
+            if not status.online:
+                self.switch_finished.emit(
+                    False,
+                    status.message or "未能连接到 SnowLuma QQ 服务",
+                    next_url,
+                    next_token,
+                    status,
+                    used_pw,
+                )
+                return
+            patch: dict[str, object] = {
+                "mode": "snowluma",
+                "snowluma_url": next_url,
+                "access_token": next_token,
+            }
+            if used_pw:
+                patch["snowluma_webui_password"] = used_pw
+            self._config_store.update(**patch)
+            who = f"{status.nickname or 'QQ'} ({status.uin})"
+            self.switch_finished.emit(
+                True,
+                f"已切换 SnowLuma 登录账号为 {who}",
+                next_url,
+                next_token,
+                status,
+                used_pw,
+            )
+        except Exception as exc:
+            if not self.isInterruptionRequested():
+                self.switch_finished.emit(
+                    False,
+                    str(exc),
+                    cfg.snowluma_url,
+                    cfg.access_token,
+                    ConnectionStatus(mode="snowluma", online=False, message=str(exc)),
+                    self._webui_password or cfg.snowluma_webui_password,
+                )

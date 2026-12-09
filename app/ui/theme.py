@@ -178,6 +178,16 @@ def build_stylesheet(dark: bool) -> str:
         color: {banner_text};
         font-size: 12px;
     }}
+    QFrame#UploadTargetBanner {{
+        background-color: {"rgba(56, 189, 248, 0.12)" if dark else "rgba(2, 132, 199, 0.09)"};
+        border: 1px solid {"rgba(56, 189, 248, 0.30)" if dark else "rgba(2, 132, 199, 0.25)"};
+        border-radius: 8px;
+    }}
+    QLabel#UploadTargetLabel {{
+        color: {"#BAE6FD" if dark else "#0369A1"};
+        font-size: 11px;
+        font-weight: 600;
+    }}
     QFrame#TaskDock {{
         background-color: {p.panel_bg};
         border: 1px solid {p.border};
