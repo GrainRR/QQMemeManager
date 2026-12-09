@@ -318,3 +318,134 @@ def test_ui_autostart_installs_and_launches_snowluma(tmp_path: Path, monkeypatch
     win.deleteLater()
     app.processEvents()
     assert stopped == [True]
+
+
+def test_default_maximized_and_splitter_proportions(tmp_path: Path):
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(data_dir=tmp_path / "data", initial_mode="mock", enable_network_lookup=False)
+    win.show()
+    _pump_until(app, lambda: len(win._qq_faces) == 8)
+
+    # Window starts maximized by default
+    assert win.isMaximized() is True
+
+    # Simulate a typical desktop viewport (1600x900) and verify Export/Upload sit at minimum
+    # while Workspace occupies the majority of the screen
+    win.showNormal()
+    win.resize(1600, 900)
+    app.processEvents()
+    win._apply_default_splitter_sizes()
+    app.processEvents()
+
+    sizes = win.splitter.sizes()
+    assert len(sizes) == 3
+    left_w, center_w, right_w = sizes
+    assert left_w == win.export_zone.minimumSizeHint().width()
+    assert right_w == win.upload_zone.minimumSizeHint().width()
+    assert center_w > left_w * 2
+    assert center_w > right_w * 2
+
+    win.close()
+    win.deleteLater()
+    app.processEvents()
+
+
+def test_workspace_sort_by_name_and_time_toggle(tmp_path: Path):
+    from PySide6.QtWidgets import QPushButton
+
+    from app.core.models import StagedItem
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(data_dir=tmp_path / "data", initial_mode="mock", enable_network_lookup=False)
+    win.show()
+    _pump_until(app, lambda: len(win._qq_faces) == 8)
+
+    # Check button ordering in Workspace subbar: 按备注排序 -> 按名称排序 -> 按时间排序
+    chips = [b.text() for b in win.workspace_zone.findChildren(QPushButton) if b.property("variant") == "chip"]
+    idx_desc = chips.index("按备注排序")
+    assert chips[idx_desc + 1] == "按名称排序"
+    assert chips[idx_desc + 2] == "按时间排序"
+
+    # Stage 3 items with distinct desc, file_name, and added_at timestamps
+    items = [
+        StagedItem(
+            id="s-mid",
+            source="local",
+            md5="m2",
+            desc="B_备注",
+            file_name="charlie.png",
+            mime_type="image/png",
+            ext="png",
+            size_bytes=10,
+            added_at=2000.0,
+        ),
+        StagedItem(
+            id="s-new",
+            source="local",
+            md5="m3",
+            desc="C_备注",
+            file_name="alpha.png",
+            mime_type="image/png",
+            ext="png",
+            size_bytes=10,
+            added_at=3000.0,
+        ),
+        StagedItem(
+            id="s-old",
+            source="local",
+            md5="m1",
+            desc="A_备注",
+            file_name="bravo.png",
+            mime_type="image/png",
+            ext="png",
+            size_bytes=10,
+            added_at=1000.0,
+        ),
+    ]
+    win.workspace_zone.set_items(items)
+
+    # Sort by name -> alpha, bravo, charlie
+    win.workspace_zone.btn_sort_name.click()
+    assert [x.file_name for x in win.workspace_zone.items()] == ["alpha.png", "bravo.png", "charlie.png"]
+
+    # First click on 按时间排序 -> ascending (oldest first)
+    win.workspace_zone.btn_sort_time.click()
+    assert [x.id for x in win.workspace_zone.items()] == ["s-old", "s-mid", "s-new"]
+    assert "↑" in win.workspace_zone.btn_sort_time.text()
+
+    # Second click on 按时间排序 -> descending (newest first)
+    win.workspace_zone.btn_sort_time.click()
+    assert [x.id for x in win.workspace_zone.items()] == ["s-new", "s-mid", "s-old"]
+    assert "↓" in win.workspace_zone.btn_sort_time.text()
+
+    # Third click toggles back to ascending
+    win.workspace_zone.btn_sort_time.click()
+    assert [x.id for x in win.workspace_zone.items()] == ["s-old", "s-mid", "s-new"]
+    assert "↑" in win.workspace_zone.btn_sort_time.text()
+
+    # Switching back to 按备注排序 resets time sort direction so next time click is ascending again
+    btn_desc = next(b for b in win.workspace_zone.findChildren(QPushButton) if b.text() == "按备注排序")
+    btn_desc.click()
+    assert [x.desc for x in win.workspace_zone.items()] == ["A_备注", "B_备注", "C_备注"]
+    assert win.workspace_zone.btn_sort_time.text() == "按时间排序"
+
+    win.workspace_zone.btn_sort_time.click()
+    assert [x.id for x in win.workspace_zone.items()] == ["s-old", "s-mid", "s-new"]
+
+    # Also verify scan_local_directory preserves source file modification times
+    scan_dir = tmp_path / "scan_times"
+    scan_dir.mkdir()
+    f_old = scan_dir / "z_older.png"
+    f_new = scan_dir / "a_newer.png"
+    f_old.write_bytes(_render_sample_png((10, 20, 30), (240, 240, 240), 1))
+    f_new.write_bytes(_render_sample_png((50, 120, 200), (240, 240, 240), 2))
+    os.utime(f_old, (1700000100, 1700000100))
+    os.utime(f_new, (1700000900, 1700000900))
+    win.workspace_zone._clear_all()
+    win._scan_dir_to_workspace(str(scan_dir))
+    win.workspace_zone.btn_sort_time.click()
+    assert [x.file_name for x in win.workspace_zone.items()] == ["z_older.png", "a_newer.png"]
+
+    win.close()
+    win.deleteLater()
+    app.processEvents()

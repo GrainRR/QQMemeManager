@@ -102,6 +102,7 @@ class MainWindow(QMainWindow):
         self._pending_pull_ids: set[str] = set()
         self._pull_total_thumbs = 0
         self._view_mode = "split"
+        self._initial_splitter_applied = False
         self._closing = False
         self._active_worker: PausableWorker | None = None
         self._aux_workers: list[object] = []
@@ -116,12 +117,14 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(build_app_icon())
         self.resize(1460, 880)
         self.setMinimumSize(1024, 680)
+        self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
 
         self._build_ui()
         self.export_zone.set_pull_source(self.config_store.get().pull_source)
         self._apply_theme(self.config_store.get().theme == "dark")
         self._restore_workspace_and_upload()
         self._setup_shortcuts()
+        QTimer.singleShot(0, self._apply_default_splitter_sizes)
 
         QTimer.singleShot(50, self._startup_init)
 
@@ -254,9 +257,10 @@ class MainWindow(QMainWindow):
         self.splitter.addWidget(self.export_zone)
         self.splitter.addWidget(self.workspace_zone)
         self.splitter.addWidget(self.upload_zone)
-        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
-        self.splitter.setStretchFactor(2, 1)
+        self.splitter.setStretchFactor(2, 0)
         body_layout.addWidget(self.splitter, 1)
 
         # Collapsible Bottom Task Monitor
@@ -338,7 +342,24 @@ class MainWindow(QMainWindow):
         self.workspace_zone.set_expanded(mode == "workspace")
         self.upload_zone.set_expanded(mode == "upload")
         if mode == "split":
-            self.splitter.setSizes([1, 1, 1])
+            self._apply_default_splitter_sizes()
+
+    def _apply_default_splitter_sizes(self) -> None:
+        if self._view_mode != "split":
+            return
+        left_min = max(1, self.export_zone.minimumSizeHint().width())
+        right_min = max(1, self.upload_zone.minimumSizeHint().width())
+        avail = self.splitter.width()
+        if avail <= 0:
+            avail = max(self.width() - 24, left_min + right_min + 480)
+        center_w = max(self.workspace_zone.minimumSizeHint().width(), avail - left_min - right_min)
+        self.splitter.setSizes([left_min, center_w, right_min])
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._initial_splitter_applied:
+            self._initial_splitter_applied = True
+            QTimer.singleShot(0, self._apply_default_splitter_sizes)
 
     def _toggle_task_dock(self) -> None:
         self._set_task_dock_visible(not self.task_dock.isVisible())
@@ -956,15 +977,22 @@ class MainWindow(QMainWindow):
     def _send_qq_to_workspace(self, faces: list[QQFaceItem], replace: bool) -> None:
         staged: list[StagedItem] = []
         failed_local = 0
-        for f in faces:
+        base_ts = time.time()
+        for idx, f in enumerate(faces):
             if f.source_kind == "local_qq" and f.local_path:
                 try:
                     raw = read_local_qq_emoji_bytes(f.local_path, category=f.category, convert_apng=True)
                     base_name = os.path.basename(f.local_path) or f"{f.md5[:8]}.png"
+                    added_ts = (
+                        os.path.getmtime(f.local_path)
+                        if os.path.exists(f.local_path)
+                        else base_ts + idx * 1e-3
+                    )
                     staged_item = self.workspace_store.save_local_bytes(
                         file_name=base_name,
                         data=raw,
                         desc=f.desc,
+                        added_at=added_ts,
                     )
                     staged.append(staged_item)
                 except Exception:
@@ -982,7 +1010,7 @@ class MainWindow(QMainWindow):
                         ext="png",
                         size_bytes=0,
                         qq_url=f.url,
-                        added_at=time.time(),
+                        added_at=base_ts + idx * 1e-3,
                     )
                 )
         if replace:
@@ -1027,8 +1055,10 @@ class MainWindow(QMainWindow):
         failed = 0
         for p in file_paths:
             try:
-                raw = Path(p).read_bytes()
-                item = self.workspace_store.save_local_bytes(os.path.basename(p), raw)
+                path_obj = Path(p)
+                raw = path_obj.read_bytes()
+                mtime = path_obj.stat().st_mtime
+                item = self.workspace_store.save_local_bytes(os.path.basename(p), raw, added_at=mtime)
                 if item.md5 not in existing_md5s:
                     existing_md5s.add(item.md5)
                     added.append(item)

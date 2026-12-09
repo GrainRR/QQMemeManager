@@ -23,7 +23,7 @@ def main() -> int:
         data_dir=Path(args.data_dir) if args.data_dir else None,
         initial_mode="mock" if args.mock else None,
     )
-    window.show()
+    window.showMaximized()
     return app.exec()
 
 

@@ -190,7 +190,13 @@ class WorkspaceStore:
                 pass
         self._save()
 
-    def save_local_bytes(self, file_name: str, data: bytes, desc: str | None = None) -> StagedItem:
+    def save_local_bytes(
+        self,
+        file_name: str,
+        data: bytes,
+        desc: str | None = None,
+        added_at: float | None = None,
+    ) -> StagedItem:
         fmt = detect_image_format(data)
         if fmt.ext == "bin":
             raise ValueError(f"不支持或无法识别的图片格式: {file_name}")
@@ -210,7 +216,7 @@ class WorkspaceStore:
             ext=fmt.ext,
             size_bytes=len(data),
             local_file_id=disk_name,
-            added_at=time.time(),
+            added_at=float(added_at) if added_at is not None else time.time(),
         )
 
     def read_local_bytes(self, local_file_id: str) -> bytes:
@@ -298,7 +304,8 @@ def scan_local_directory(folder_path: str, workspace_store: WorkspaceStore) -> t
                 skipped += 1
                 continue
             desc = manifest_desc.get(file_path.name, strip_file_extension(file_path.name))
-            items.append(workspace_store.save_local_bytes(file_path.name, raw, desc=desc))
+            mtime = file_path.stat().st_mtime
+            items.append(workspace_store.save_local_bytes(file_path.name, raw, desc=desc, added_at=mtime))
         except Exception:
             skipped += 1
     return items, skipped

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
@@ -31,17 +33,16 @@ class WorkspaceZoneWidget(QFrame):
         super().__init__(parent)
         self.setObjectName("ZonePanel")
         self._items: list[StagedItem] = []
+        self._time_sort_next_desc = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
         # Header
-        header = QHBoxLayout()
-        header.setContentsMargins(14, 12, 14, 10)
-        header.setSpacing(8)
-        title_box = QVBoxLayout()
-        title_box.setSpacing(2)
+        header = QVBoxLayout()
+        header.setContentsMargins(14, 10, 14, 8)
+        header.setSpacing(3)
         top_title = QHBoxLayout()
         top_title.setSpacing(6)
         tag = QLabel("WORKSPACE")
@@ -50,30 +51,35 @@ class WorkspaceZoneWidget(QFrame):
         title.setObjectName("ZoneTitle")
         self.count_badge = QLabel("0")
         self.count_badge.setObjectName("CountBadge")
-        top_title.addWidget(tag)
-        top_title.addWidget(title)
-        top_title.addWidget(self.count_badge)
-        top_title.addStretch(1)
-        self.sub_label = QLabel("拖拽卡片排顺序 · QQ 0 / 本地 0")
-        self.sub_label.setObjectName("MutedLabel")
-        title_box.addLayout(top_title)
-        title_box.addWidget(self.sub_label)
 
         btn_add = QPushButton("添加图片")
         btn_add.clicked.connect(self._pick_files)
         self.btn_expand = QPushButton("全屏")
         self.btn_expand.clicked.connect(self.expand_toggled.emit)
-        header.addLayout(title_box, 1)
-        header.addWidget(btn_add)
-        header.addWidget(self.btn_expand)
+
+        top_title.addWidget(tag)
+        top_title.addWidget(title)
+        top_title.addWidget(self.count_badge)
+        top_title.addStretch(1)
+        top_title.addWidget(btn_add)
+        top_title.addWidget(self.btn_expand)
+        self.sub_label = QLabel("拖拽卡片排顺序 · QQ 0 / 本地 0")
+        self.sub_label.setObjectName("MutedLabel")
+        header.addLayout(top_title)
+        header.addWidget(self.sub_label)
         root.addLayout(header)
 
         # SubBar
         subbar = QFrame()
         subbar.setObjectName("ZoneSubBar")
-        sub_layout = QHBoxLayout(subbar)
+        sub_layout = QVBoxLayout(subbar)
         sub_layout.setContentsMargins(10, 6, 10, 6)
         sub_layout.setSpacing(4)
+
+        sub_row1 = QHBoxLayout()
+        sub_row1.setSpacing(4)
+        sub_row2 = QHBoxLayout()
+        sub_row2.setSpacing(4)
 
         btn_scan = QPushButton("扫描目录")
         btn_scan.setProperty("variant", "chip")
@@ -81,6 +87,13 @@ class WorkspaceZoneWidget(QFrame):
         btn_sort_desc = QPushButton("按备注排序")
         btn_sort_desc.setProperty("variant", "chip")
         btn_sort_desc.clicked.connect(self._sort_by_desc)
+        self.btn_sort_name = QPushButton("按名称排序")
+        self.btn_sort_name.setProperty("variant", "chip")
+        self.btn_sort_name.clicked.connect(self._sort_by_name)
+        self.btn_sort_time = QPushButton("按时间排序")
+        self.btn_sort_time.setProperty("variant", "chip")
+        self.btn_sort_time.setToolTip("按加入/文件时间正序排列（再次点击切换为逆序）")
+        self.btn_sort_time.clicked.connect(self._sort_by_time)
         btn_rev = QPushButton("倒序反转")
         btn_rev.setProperty("variant", "chip")
         btn_rev.clicked.connect(self._reverse_order)
@@ -88,11 +101,11 @@ class WorkspaceZoneWidget(QFrame):
         btn_dedup.setProperty("variant", "chip")
         btn_dedup.clicked.connect(self._deduplicate)
 
-        sub_layout.addWidget(btn_scan)
-        sub_layout.addWidget(btn_sort_desc)
-        sub_layout.addWidget(btn_rev)
-        sub_layout.addWidget(btn_dedup)
-        sub_layout.addStretch(1)
+        sub_row1.addWidget(btn_scan)
+        sub_row1.addWidget(btn_sort_desc)
+        sub_row1.addWidget(self.btn_sort_name)
+        sub_row1.addWidget(self.btn_sort_time)
+        sub_row1.addStretch(1)
 
         self.btn_top = QPushButton("置顶")
         self.btn_top.setProperty("variant", "chip")
@@ -107,10 +120,15 @@ class WorkspaceZoneWidget(QFrame):
         btn_clear.setProperty("variant", "chip")
         btn_clear.clicked.connect(self._clear_all)
 
-        sub_layout.addWidget(self.btn_top)
-        sub_layout.addWidget(self.btn_bottom)
-        sub_layout.addWidget(self.btn_remove)
-        sub_layout.addWidget(btn_clear)
+        sub_row2.addWidget(btn_rev)
+        sub_row2.addWidget(btn_dedup)
+        sub_row2.addStretch(1)
+        sub_row2.addWidget(self.btn_top)
+        sub_row2.addWidget(self.btn_bottom)
+        sub_row2.addWidget(self.btn_remove)
+        sub_row2.addWidget(btn_clear)
+        sub_layout.addLayout(sub_row1)
+        sub_layout.addLayout(sub_row2)
         root.addWidget(subbar)
 
         # Reorderable Grid
@@ -168,16 +186,22 @@ class WorkspaceZoneWidget(QFrame):
         local_count = len(self._items) - qq_count
         self.sub_label.setText(f"拖拽卡片排顺序 · QQ {qq_count} / 本地 {local_count}")
 
-        entries = [
-            GridCardEntry(
-                key=item.emoji_id if item.source == "qq" and item.emoji_id else item.local_file_id or item.id,
-                title=item.desc,
-                sub_badge="QQ云端" if item.source == "qq" else "本地新图",
-                sub_badge_color="#0284C7" if item.source == "qq" else "#7C3AED",
-                tooltip=f"#{idx + 1} {item.desc or item.file_name}\nMD5: {item.md5}",
+        entries = []
+        for idx, item in enumerate(self._items):
+            ts_line = (
+                f"\n时间: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(item.added_at))}"
+                if item.added_at > 0
+                else ""
             )
-            for idx, item in enumerate(self._items)
-        ]
+            entries.append(
+                GridCardEntry(
+                    key=item.emoji_id if item.source == "qq" and item.emoji_id else item.local_file_id or item.id,
+                    title=item.desc,
+                    sub_badge="QQ云端" if item.source == "qq" else "本地新图",
+                    sub_badge_color="#0284C7" if item.source == "qq" else "#7C3AED",
+                    tooltip=f"#{idx + 1} {item.desc or item.file_name}\n名称: {item.file_name}\nMD5: {item.md5}{ts_line}",
+                )
+            )
         self.grid.grid_model().set_items(entries)
         self._update_controls()
 
@@ -215,6 +239,7 @@ class WorkspaceZoneWidget(QFrame):
         adjusted_insert = max(0, insert_row - removed_before)
         remaining = [item for idx, item in enumerate(self._items) if idx not in drag_set]
         next_items = remaining[:adjusted_insert] + moving + remaining[adjusted_insert:]
+        self._reset_time_sort_indicator()
         self.set_items(next_items)
         self.grid.select_rows(list(range(adjusted_insert, adjusted_insert + len(moving))))
         self.items_changed.emit(next_items)
@@ -226,6 +251,7 @@ class WorkspaceZoneWidget(QFrame):
         picked = [item for idx, item in enumerate(self._items) if idx in sel_set]
         rest = [item for idx, item in enumerate(self._items) if idx not in sel_set]
         next_items = picked + rest if edge == "top" else rest + picked
+        self._reset_time_sort_indicator()
         self.set_items(next_items)
         new_rows = list(range(len(picked))) if edge == "top" else list(range(len(rest), len(next_items)))
         self.grid.select_rows(new_rows)
@@ -240,19 +266,48 @@ class WorkspaceZoneWidget(QFrame):
         self.items_changed.emit(next_items)
 
     def _clear_all(self) -> None:
+        self._reset_time_sort_indicator()
         if not self._items:
             return
         self.set_items([])
         self.items_changed.emit([])
 
+    def _reset_time_sort_indicator(self) -> None:
+        self._time_sort_next_desc = False
+        self.btn_sort_time.setText("按时间排序")
+
     def _sort_by_desc(self) -> None:
+        self._reset_time_sort_indicator()
         if len(self._items) < 2:
             return
         next_items = sorted(self._items, key=lambda x: (x.desc or x.file_name).lower())
         self.set_items(next_items)
         self.items_changed.emit(next_items)
 
+    def _sort_by_name(self) -> None:
+        self._reset_time_sort_indicator()
+        if len(self._items) < 2:
+            return
+        next_items = sorted(self._items, key=lambda x: ((x.file_name or x.desc).lower(), x.desc.lower()))
+        self.set_items(next_items)
+        self.items_changed.emit(next_items)
+
+    def _sort_by_time(self) -> None:
+        if len(self._items) < 2:
+            return
+        descending = self._time_sort_next_desc
+        next_items = sorted(
+            self._items,
+            key=lambda x: (float(x.added_at or 0.0), (x.file_name or x.desc).lower()),
+            reverse=descending,
+        )
+        self._time_sort_next_desc = not descending
+        self.btn_sort_time.setText("按时间排序 ↓" if descending else "按时间排序 ↑")
+        self.set_items(next_items)
+        self.items_changed.emit(next_items)
+
     def _reverse_order(self) -> None:
+        self._reset_time_sort_indicator()
         if len(self._items) < 2:
             return
         next_items = list(reversed(self._items))
